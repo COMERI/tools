@@ -182,10 +182,6 @@ ComputeNodalGradScalarScsBoundaryAlg::execute()
     metaData.locally_owned_part()
     & stk::mesh::selectUnion(partVec_);
 
-  std::cout << "check the name and size: " << partVec_.size() << std::endl;
-  for ( size_t k = 0; k < partVec_.size(); ++k )
-    std::cout << "partVec name is: " << partVec_[k]->name() << std::endl;
-  
   // gradScalarQ is neither zeroed nor summed here; the owning driver does
   // both. This algorithm only adds the boundary-face contribution.
 

@@ -42,7 +42,6 @@ public:
   {
     auto it = algMap_.find(type);
     if (it == algMap_.end()) {
-      std::cout << "First in... what is the part name? " << part->name() << std::endl;
       algMap_[type] =
         std::make_unique<Alg>(
           bulk_,

@@ -20,9 +20,8 @@ public:
 
   // set of parts
   std::vector<stk::mesh::Part*> partVec_;
-
-  void add_part(stk::mesh::Part* thePart) { partVec_.push_back(thePart);
-    std::cout << "in add, name and size: " << thePart->name() << " " << partVec_.size() << std::endl;};
+  
+  void add_part(stk::mesh::Part* thePart) { partVec_.push_back(thePart);};
 };
 
 } // namespace mare

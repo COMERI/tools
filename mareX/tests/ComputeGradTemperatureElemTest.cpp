@@ -45,7 +45,6 @@ main(int argc, char** argv)
 
     // type(s) of algorithm(s)
     const mare::AlgorithmType intAlgType = mare::INTERIOR;
-    const mare::AlgorithmType bcAlgType = mare::WALL;
     
     stk::io::StkMeshIoBroker io(comm);
 
@@ -145,7 +144,7 @@ main(int argc, char** argv)
         auto temp = ngpTemperature(node);
         
         double sum = T0;
-        for (int dim = 0; dim < nDim; ++dim) {
+        for (unsigned int dim = 0; dim < nDim; ++dim) {
           sum += ax[dim] * xyz[dim];
         }
         
@@ -218,7 +217,7 @@ main(int argc, char** argv)
           auto grad = gradTemperatureData.entity_values(node);
           
           double error = 0.0;
-          for (int dim = 0; dim < nDim; ++dim) {
+          for (unsigned int dim = 0; dim < nDim; ++dim) {
             error = std::max(error,
                              std::abs(grad(stk::mesh::ComponentIdx(dim)) - ax[dim]));
           }

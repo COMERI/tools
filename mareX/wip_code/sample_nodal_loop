@@ -104,3 +104,17 @@ The table must be rebuilt when the mesh changes. Bucket ids are only valid until
 Changing a value at run time is a small host-to-device copy. It falls under the same input-sync rule as your other inputs.
 
 Choosing between them: a field is the simpler design. STK moves it through mesh changes and it handles values that vary in space or time. The table is lighter when the data is a handful of per-part constants, but you carry the rebuild logic. Because Mare-Nalu already uses fields, I'd start there, and I'd add the table only if memory or setup cost shows up.
+
+Check topo
+
+          stk::mesh::Selector selector(*boundaryPart);
+          auto buckets = bulk.get_buckets(metaData.side_rank(), selector);
+          
+          for (const auto* bucket : buckets) {
+            std::cout << "This is.... " << bucket->topology() << '\n';
+          }
+          
+          // check to make sure that this part is a TRI_3
+          if (boundaryPart->topology() != stk::topology::TRIANGLE_3) {
+            std::cout << "Expected TRI_3 part: " << boundaryPart->name() << ", actual topology: " << boundaryPart->topology().name() << std::endl;
+          }

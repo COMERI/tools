@@ -171,7 +171,7 @@ main(int argc, char** argv)
           auto temp = ngpTemperature(node);
           
           double sum = T0;
-          for (int dim = 0; dim < nDim; ++dim) {
+          for (unsigned int dim = 0; dim < nDim; ++dim) {
             sum += ax[dim] * xyz[dim];
           }
           
@@ -239,18 +239,6 @@ main(int argc, char** argv)
         // add all of the wall parts
         for (const std::string& name : {"surface_1", "surface_2", "surface_3", "surface_4", "surface_5", "surface_6"}) {
           stk::mesh::Part* boundaryPart = metaData.get_part(name);
-          
-          stk::mesh::Selector selector(*boundaryPart);
-          auto buckets = bulk.get_buckets(metaData.side_rank(), selector);
-          
-          for (const auto* bucket : buckets) {
-            std::cout << "This is.... " << bucket->topology() << '\n';
-          }
-          
-          // check to make sure that this part is a TRI_3
-          if (boundaryPart->topology() != stk::topology::TRIANGLE_3) {
-            std::cout << "Expected TRI_3 part: " << boundaryPart->name() << ", actual topology: " << boundaryPart->topology().name() << std::endl;
-          }
           
           // proceed: the first surface builds the wall algorithm, the rest add their part
           gradScsDriver.add_algorithm<mare::ComputeNodalGradScalarScsBoundaryAlg>(
@@ -335,7 +323,7 @@ main(int argc, char** argv)
             auto grad = gradTemperatureData.entity_values(node);
             
             double error = 0.0;
-            for (int dim = 0; dim < nDim; ++dim) {
+            for (unsigned int dim = 0; dim < nDim; ++dim) {
               error = std::max(error,
                                std::abs(grad(stk::mesh::ComponentIdx(dim)) - ax[dim]));
             }

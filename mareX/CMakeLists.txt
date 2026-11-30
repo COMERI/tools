@@ -3,6 +3,12 @@ cmake_minimum_required(VERSION 3.20)
 
 project(mare LANGUAGES CXX)
 
+add_compile_options(
+    -Wall
+    -Wextra
+    -Werror
+)
+
 enable_testing()
 
 #

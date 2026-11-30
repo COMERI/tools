@@ -46,9 +46,9 @@ private:
   // host-only algorithms.
 
   stk::mesh::Field<double>& coordinates_;
+  stk::mesh::Field<double>& dualNodalVolume_;
   stk::mesh::Field<double>& scalarQ_;
   stk::mesh::Field<double>& gradScalarQ_;
-  stk::mesh::Field<double>& dualNodalVolume_;
 };
 
 } // namespace mare

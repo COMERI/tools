@@ -1,1 +1,1 @@
-./cvfem_gradient_test mesh.exo
+./mare mesh.exo
