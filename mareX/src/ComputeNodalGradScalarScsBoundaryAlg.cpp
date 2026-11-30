@@ -9,8 +9,8 @@
 #include <stk_mesh/base/NgpTypes.hpp>
 #include <stk_mesh/base/GetNgpMesh.hpp>
 
-namespace
-{
+namespace mare{
+namespace{
 
 using ExecSpace = stk::ngp::ExecSpace;
 using DeviceSpace = stk::ngp::DeviceSpace;
@@ -70,8 +70,6 @@ void compute_face_gradient(
     ptr,
     Element::numScsIp,
     Element::nodesPerElement);
-
-  ptr += shapeFcnBytes / sizeof(double);
 
   // The shape functions at the SCS integration points do not depend on the
   // face, so they are filled once per thread.
@@ -156,7 +154,6 @@ void compute_face_gradient(
 
 } // namespace
 
-
 ComputeNodalGradScalarScsBoundaryAlg::
 ComputeNodalGradScalarScsBoundaryAlg(
   stk::mesh::BulkData& bulk,
@@ -185,9 +182,12 @@ ComputeNodalGradScalarScsBoundaryAlg::execute()
     metaData.locally_owned_part()
     & stk::mesh::selectUnion(partVec_);
 
-  // gradScalarQ is not initialized here. It is zeroed and the element
-  // contributions are added by the element algorithm, which runs first. This
-  // algorithm only adds the boundary-face contribution.
+  std::cout << "check the name and size: " << partVec_.size() << std::endl;
+  for ( size_t k = 0; k < partVec_.size(); ++k )
+    std::cout << "partVec name is: " << partVec_[k]->name() << std::endl;
+  
+  // gradScalarQ is neither zeroed nor summed here; the owning driver does
+  // both. This algorithm only adds the boundary-face contribution.
 
   // Tri3 faces (add more topos if needed)
   stk::mesh::Selector s_tri3 =
@@ -196,9 +196,6 @@ ComputeNodalGradScalarScsBoundaryAlg::execute()
         stk::topology::TRI_3);
 
   execute_face<cvfem::Tri3SCSElement>(s_tri3);
-
-  // The caller sums contributions across shared nodes once, after the element
-  // and boundary-face algorithms have both run.
 
   // Computed field current in device memory; synchronize to host only for I/O.
 }
@@ -281,3 +278,5 @@ template void
 ComputeNodalGradScalarScsBoundaryAlg::execute_face<
   cvfem::Tri3SCSElement>(
     const stk::mesh::Selector& selector);
+
+} // namespace mare  

@@ -1,6 +1,7 @@
 #ifndef COMPUTE_NODAL_GRAD_SCALAR_SCV_ELEM_ALG_H
 #define COMPUTE_NODAL_GRAD_SCALAR_SCV_ELEM_ALG_H
 
+#include "Algorithm.h"
 #include "CVFEMElementTraits.h"
 
 #include <stk_mesh/base/BulkData.hpp>
@@ -10,7 +11,9 @@
 
 #include <vector>
 
-class ComputeNodalGradScalarScvElemAlg
+namespace mare{
+
+class ComputeNodalGradScalarScvElemAlg : public Algorithm
 {
 public:
 
@@ -24,10 +27,8 @@ public:
 
   ~ComputeNodalGradScalarScvElemAlg() = default;
 
-  void execute();
-
-  std::vector<stk::mesh::Part*> partVec_;
-
+  void execute() override;
+  
 private:
 
   template <typename Element>
@@ -49,5 +50,7 @@ private:
   stk::mesh::Field<double>& gradScalarQ_;
   stk::mesh::Field<double>& dualNodalVolume_;
 };
+
+} // namespace mare
 
 #endif

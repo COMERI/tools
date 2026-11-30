@@ -9,10 +9,10 @@
 
 #include <cstddef>
 
-// Tet4 sub-control-volume (SCV) element.
+// Tet4 sub-control-volume (SCV) element
 
-namespace cvfem
-{
+namespace mare{
+namespace cvfem{
 
 struct Tet4SCVElement
 {
@@ -254,5 +254,6 @@ struct Tet4SCVElement
 };
 
 } // namespace cvfem
+} // namespace mare
 
 #endif

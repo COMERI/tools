@@ -11,8 +11,8 @@
 
 // Tet4 sub-control-surface (SCS) element.
 
-namespace cvfem
-{
+namespace mare{
+namespace cvfem{
 
 struct Tet4SCSElement
 {
@@ -272,5 +272,6 @@ struct Tet4SCSElement
 };
 
 } // namespace cvfem
+} // namespace mare
 
 #endif

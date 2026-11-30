@@ -1,6 +1,8 @@
 #include "ComputeNodalVolumeElemAlg.h"
 #include "ComputeNodalGradScalarScsElemAlg.h"
 #include "ComputeNodalGradScalarScsBoundaryAlg.h"
+#include "ComputeNodalVolumeDriver.h"
+#include "ComputeNodalGradScalarDriver.h"
 
 #include <Kokkos_Core.hpp>
 
@@ -40,7 +42,11 @@ main(int argc, char** argv)
 
     // Read the mesh.
     std::string meshFile =
-      std::string(CVFEM_SOURCE_DIR) + "/mesh/3d_tet4_taylor_green_0p4.exo";
+      std::string(MARE_SOURCE_DIR) + "/mesh/3d_tet4_taylor_green_0p4.exo";
+
+    // type(s) of algorithm(s)
+    const mare::AlgorithmType intAlgType = mare::INTERIOR;
+    const mare::AlgorithmType bcAlgType = mare::WALL;
     
     stk::io::StkMeshIoBroker io(comm);
 
@@ -158,32 +164,41 @@ main(int argc, char** argv)
           stk::topology::TRI_3);
 
       // Calculate dual nodal volumes.
-      ComputeNodalVolumeElemAlg dnvElemAlgorithm(
+      mare::ComputeNodalVolumeDriver dnvDriver(
         bulk,
+        dualNodalVolume);
+
+      dnvDriver.add_algorithm<mare::ComputeNodalVolumeElemAlg>(
+        intAlgType,
         &tet4Part,
         *coordinates,
         dualNodalVolume);
-      dnvElemAlgorithm.execute();
+     
+      dnvDriver.execute();
 
-      // Construct the nodal-gradient algorithm (interior elements).
-      ComputeNodalGradScalarScsElemAlg gradElemAlgorithm(
+      // Calculate the nodal gradient from the interior elements and the
+      // boundary faces.
+      mare::ComputeNodalGradScalarDriver gradDriver(
         bulk,
+        gradTemperature);
+
+      gradDriver.add_algorithm<mare::ComputeNodalGradScalarScsElemAlg>(
+        intAlgType,
         &tet4Part,
         *coordinates,
         dualNodalVolume,
         temperature,
         gradTemperature);
-      gradElemAlgorithm.execute();
-
-      // Construct the nodal-gradient algorithm (boundary).
-      ComputeNodalGradScalarScsBoundaryAlg gradBoundaryAlgorithm(
-        bulk,
+        
+      gradDriver.add_algorithm<mare::ComputeNodalGradScalarScsBoundaryAlg>(
+        bcAlgType,
         &tri3Part,
         *coordinates,
         dualNodalVolume,
         temperature,
         gradTemperature);
-      gradBoundaryAlgorithm.execute();
+  
+      gradDriver.execute();
 
       // Synchronize before host-side inspection.
       gradTemperature.sync_to_host();

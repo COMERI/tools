@@ -5,11 +5,9 @@
 
 // Geometry helpers shared by the CVFEM element classes.
 
-namespace cvfem
-{
-
-namespace detail
-{
+namespace mare{
+namespace cvfem{
+namespace detail{
 
 // Volume of a trilinear Hex8 patch: the sum over a 2x2x2 Gauss rule of
 // det(J), with J_{rc} = sum_n x_{n,r} dN_n/dxi_c.
@@ -209,7 +207,7 @@ void tri3_shape_functions(
 }
 
 } // namespace detail
-
 } // namespace cvfem
+} // namespace mare
 
 #endif

@@ -1,6 +1,7 @@
 #ifndef COMPUTE_NODAL_GRAD_SCALAR_SCS_BOUNDARY_ALG_H
 #define COMPUTE_NODAL_GRAD_SCALAR_SCS_BOUNDARY_ALG_H
 
+#include "Algorithm.h"
 #include "CVFEMElementTraits.h"
 
 #include <stk_mesh/base/BulkData.hpp>
@@ -9,7 +10,9 @@
 #include <stk_mesh/base/Selector.hpp>
 #include <vector>
 
-class ComputeNodalGradScalarScsBoundaryAlg
+namespace mare{
+
+class ComputeNodalGradScalarScsBoundaryAlg : public Algorithm
 {
 public:
 
@@ -23,9 +26,7 @@ public:
 
   ~ComputeNodalGradScalarScsBoundaryAlg() = default;
 
-  void execute();
-
-  std::vector<stk::mesh::Part*> partVec_;
+  void execute() override;
 
 private:
 
@@ -48,5 +49,7 @@ private:
   stk::mesh::Field<double>& scalarQ_;
   stk::mesh::Field<double>& gradScalarQ_;
 };
+
+} // namespace mare
 
 #endif

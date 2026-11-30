@@ -1,7 +1,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 
-project(cvfem LANGUAGES CXX)
+project(mare LANGUAGES CXX)
 
 enable_testing()
 
@@ -24,7 +24,7 @@ message(STATUS "Trilinos_VERSION = ${Trilinos_VERSION}")
 #
 # These directories are shared by the application and all unit tests.
 #
-set(CVFEM_INCLUDE_DIRS
+set(MARE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${Trilinos_DIR}/../../../include
 )
@@ -33,9 +33,9 @@ set(CVFEM_INCLUDE_DIRS
 #
 # Common libraries
 #
-# All CVFEM executables link against Trilinos and MPI.
+# All Mare executables link against Trilinos and MPI.
 #
-set(CVFEM_LIBRARIES
+set(MARE_LIBRARIES
     ${Trilinos_LIBRARIES}
     MPI::MPI_CXX
 )
@@ -45,25 +45,29 @@ set(CVFEM_LIBRARIES
 # Main application
 #
 # The application has its own main.cpp and includes the source files
-# for the CVFEM algorithms.
+# for the MARE algorithms.
 #
-file(GLOB APP_SOURCES CONFIGURE_DEPENDS
-    src/*.cpp
+set(APP_SOURCES
+    src/AlgorithmDriver.cpp
+    src/ComputeNodalVolumeElemAlg.cpp
+    src/ComputeNodalGradScalarScvElemAlg.cpp
+    src/ComputeNodalGradScalarScsElemAlg.cpp
+    src/ComputeNodalGradScalarScsBoundaryAlg.cpp
 )
 
-add_executable(cvfem_ngp_app
+add_executable(mare
     main.cpp
     ${APP_SOURCES}
 )
 
-target_include_directories(cvfem_ngp_app
+target_include_directories(mare
     PRIVATE
-        ${CVFEM_INCLUDE_DIRS}
+        ${MARE_INCLUDE_DIRS}
 )
 
-target_link_libraries(cvfem_ngp_app
+target_link_libraries(mare
     PRIVATE
-        ${CVFEM_LIBRARIES}
+        ${MARE_LIBRARIES}
 )
 
 
@@ -87,17 +91,17 @@ function(add_cvfem_unit_test test_name)
 
     target_include_directories(${test_name}
         PRIVATE
-            ${CVFEM_INCLUDE_DIRS}
+            ${MARE_INCLUDE_DIRS}
     )
 
     target_compile_definitions(${test_name}
         PRIVATE
-        CVFEM_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        MARE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     
     target_link_libraries(${test_name}
         PRIVATE
-            ${CVFEM_LIBRARIES}
+            ${MARE_LIBRARIES}
     )
 
 endfunction()
@@ -114,6 +118,7 @@ endfunction()
 add_cvfem_unit_test(cvfem_nodal_volume_unit_test
     tests/ComputeNodalVolumeElemTest.cpp
     src/ComputeNodalVolumeElemAlg.cpp
+    src/AlgorithmDriver.cpp
 )
 
 add_test(
@@ -126,6 +131,7 @@ add_cvfem_unit_test(cvfem_grad_temperature_unit_test
     tests/ComputeGradTemperatureElemTest.cpp
     src/ComputeNodalGradScalarScvElemAlg.cpp
     src/ComputeNodalVolumeElemAlg.cpp
+    src/AlgorithmDriver.cpp
 )
 
 add_test(
@@ -139,6 +145,7 @@ add_cvfem_unit_test(cvfem_grad_temperature_scs_unit_test
     src/ComputeNodalGradScalarScsElemAlg.cpp
     src/ComputeNodalGradScalarScsBoundaryAlg.cpp
     src/ComputeNodalVolumeElemAlg.cpp
+    src/AlgorithmDriver.cpp
 )
 
 add_test(

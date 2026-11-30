@@ -11,8 +11,8 @@
 #include <stk_mesh/base/NgpTypes.hpp>
 #include <stk_mesh/base/NgpFieldBLAS.hpp>
 
-namespace
-{
+namespace mare{
+namespace{
 
 using ExecSpace = stk::ngp::ExecSpace;
 using DeviceSpace = stk::ngp::DeviceSpace;
@@ -176,12 +176,7 @@ ComputeNodalGradScalarScvElemAlg(
 void
 ComputeNodalGradScalarScvElemAlg::execute()
 {
-  stk::mesh::NgpMesh& ngpMesh =
-    stk::mesh::get_updated_ngp_mesh(bulk_);
-
   stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-  
-  const unsigned nDim = metaData.spatial_dimension();
   
   // Select locally owned elements belonging to all parts
   // associated with this algorithm.
@@ -189,18 +184,6 @@ ComputeNodalGradScalarScvElemAlg::execute()
     metaData.locally_owned_part()
     & stk::mesh::selectUnion(partVec_);
 
-  // Select all nodes on which gradScalarQ is defined.
-  // Do not restrict this selector to locally owned nodes.
-  stk::mesh::Selector s_all_nodes =
-    stk::mesh::selectUnion(partVec_)
-    & stk::mesh::selectField(gradScalarQ_);
-
-  // Initialize the output field on execution space
-  stk::mesh::field_fill<DeviceSpace>(
-    0.0,
-    gradScalarQ_,
-    s_all_nodes);
-  
   // Tet4 elements (add more topos if needed)
   stk::mesh::Selector s_tet4 =
     s_locally_owned_union
@@ -209,10 +192,6 @@ ComputeNodalGradScalarScvElemAlg::execute()
 
   execute_element<cvfem::Tet4SCVElement>(s_tet4);
 
-  // Sum contributions across shared nodes using device execution space.
-  stk::mesh::parallel_sum<DeviceSpace>(bulk_,
-                                       {&gradScalarQ_});
-  
   // Computed field current in device memory; synchronize to host only for I/O.
 }
 
@@ -294,3 +273,5 @@ template void
 ComputeNodalGradScalarScvElemAlg::execute_element<
   cvfem::Tet4SCVElement>(
     const stk::mesh::Selector& selector);
+
+} // namespace mare 
