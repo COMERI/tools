@@ -89,3 +89,32 @@ ComputeNodalGradTemperatureElemAlg::execute()
         bulk.get_buckets(stk::topology::NODE_RANK,
                          checkSelector);
 
+I wanted to visit the data per algorithm once more... Is there any design that allows for a non-face field as we discussed?
+
+Yes. The alternative is a table indexed by bucket, with the value for each part held in a small device array.
+
+Build. On the host, after the mesh is final, walk the algorithm's parts and their data. For each bucket in the union selector, write that bucket's part value into dataByBucket[bucketId]. Then copy the array to the device with a Kokkos::View.
+Use. The kernel already has bucketId, so the lookup is one indexed read per face, and dataByBucket(bucketId) is the value for the whole bucket.
+Cost. Memory is proportional to the number of buckets, with nothing stored per face. You also keep one algorithm per type, with the union of its parts.
+
+What it needs:
+
+Each selected bucket must belong to exactly one of the algorithm's parts. You already check part overlap elsewhere, so that holds.
+The table must be rebuilt when the mesh changes. Bucket ids are only valid until the next modification. You'd track that with the bulk's synchronized count and rebuild when it changes.
+Changing a value at run time is a small host-to-device copy. It falls under the same input-sync rule as your other inputs.
+
+Choosing between them: a field is the simpler design. STK moves it through mesh changes and it handles values that vary in space or time. The table is lighter when the data is a handful of per-part constants, but you carry the rebuild logic. Because Mare-Nalu already uses fields, I'd start there, and I'd add the table only if memory or setup cost shows up.
+
+Check topo
+
+          stk::mesh::Selector selector(*boundaryPart);
+          auto buckets = bulk.get_buckets(metaData.side_rank(), selector);
+          
+          for (const auto* bucket : buckets) {
+            std::cout << "This is.... " << bucket->topology() << '\n';
+          }
+          
+          // check to make sure that this part is a TRI_3
+          if (boundaryPart->topology() != stk::topology::TRIANGLE_3) {
+            std::cout << "Expected TRI_3 part: " << boundaryPart->name() << ", actual topology: " << boundaryPart->topology().name() << std::endl;
+          }

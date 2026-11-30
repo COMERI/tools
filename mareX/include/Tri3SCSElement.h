@@ -11,8 +11,8 @@
 
 // Tri3 sub-control-surface (SCS) element: a boundary face of a Tet4.
 
-namespace cvfem
-{
+namespace mare{
+namespace cvfem{
 
 struct Tri3SCSElement
 {
@@ -158,5 +158,5 @@ struct Tri3SCSElement
 };
 
 } // namespace cvfem
-
+} // namespace mare
 #endif

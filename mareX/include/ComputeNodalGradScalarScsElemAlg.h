@@ -1,36 +1,38 @@
-#ifndef COMPUTE_NODAL_GRAD_SCALAR_SCS_BOUNDARY_ALG_H
-#define COMPUTE_NODAL_GRAD_SCALAR_SCS_BOUNDARY_ALG_H
+#ifndef COMPUTE_NODAL_GRAD_SCALAR_SCS_ELEM_ALG_H
+#define COMPUTE_NODAL_GRAD_SCALAR_SCS_ELEM_ALG_H
 
+#include "Algorithm.h"
 #include "CVFEMElementTraits.h"
 
 #include <stk_mesh/base/BulkData.hpp>
 #include <stk_mesh/base/Field.hpp>
 #include <stk_mesh/base/Part.hpp>
 #include <stk_mesh/base/Selector.hpp>
+
 #include <vector>
 
-class ComputeNodalGradScalarScsBoundaryAlg
+namespace mare{
+
+class ComputeNodalGradScalarScsElemAlg : public Algorithm
 {
 public:
 
-  ComputeNodalGradScalarScsBoundaryAlg(
+  ComputeNodalGradScalarScsElemAlg(
     stk::mesh::BulkData& bulk,
     stk::mesh::Part* part,
     stk::mesh::Field<double>& coordinates,
     stk::mesh::Field<double>& dualNodalVolume,
     stk::mesh::Field<double>& scalarQ,
-    stk::mesh::Field<double>& gradScalarQ);
+    stk::mesh::Field<double>& gradscalarQ);
 
-  ~ComputeNodalGradScalarScsBoundaryAlg() = default;
+  ~ComputeNodalGradScalarScsElemAlg() = default;
 
-  void execute();
-
-  std::vector<stk::mesh::Part*> partVec_;
+  void execute() override;
 
 private:
 
   template <typename Element>
-  void execute_face(
+  void execute_element(
     const stk::mesh::Selector& selector);
 
   stk::mesh::BulkData& bulk_;
@@ -48,5 +50,7 @@ private:
   stk::mesh::Field<double>& scalarQ_;
   stk::mesh::Field<double>& gradScalarQ_;
 };
+
+} // namespace mare
 
 #endif

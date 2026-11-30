@@ -1,5 +1,8 @@
 #include "ComputeNodalVolumeElemAlg.h"
-#include "ComputeNodalGradScalarScvElemAlg.h"
+#include "ComputeNodalGradScalarScsElemAlg.h"
+#include "ComputeNodalGradScalarScsBoundaryAlg.h"
+#include "ComputeNodalVolumeDriver.h"
+#include "ComputeNodalGradScalarDriver.h"
 
 #include <Kokkos_Core.hpp>
 
@@ -39,7 +42,11 @@ main(int argc, char** argv)
 
     // Read the mesh.
     std::string meshFile =
-      std::string(CVFEM_SOURCE_DIR) + "/mesh/3d_tet4_taylor_green_0p4.exo";
+      std::string(MARE_SOURCE_DIR) + "/mesh/3d_tet4_taylor_green_0p4.exo";
+
+    // type(s) of algorithm(s)
+    const mare::AlgorithmType intAlgType = mare::INTERIOR;
+    const mare::AlgorithmType bcAlgType = mare::WALL;
     
     stk::io::StkMeshIoBroker io(comm);
 
@@ -88,7 +95,7 @@ main(int argc, char** argv)
       stk::mesh::Field<double>& gradTemperature =
         metaData.declare_field<double>(
           stk::topology::NODE_RANK,
-          "scv_grad_temperature");
+          "scs_grad_temperature");
 
       stk::mesh::put_field_on_entire_mesh(
         gradTemperature,
@@ -139,7 +146,7 @@ main(int argc, char** argv)
         auto temp = ngpTemperature(node);
         
         double sum = T0;
-        for (int dim = 0; dim < nDim; ++dim) {
+        for (unsigned int dim = 0; dim < nDim; ++dim) {
           sum += ax[dim] * xyz[dim];
         }
         
@@ -151,23 +158,47 @@ main(int argc, char** argv)
         metaData.get_topology_root_part(
           stk::topology::TETRAHEDRON_4);
 
+      // Selectr Tri3 elements
+      stk::mesh::Part& tri3Part =
+	metaData.get_topology_root_part(
+          stk::topology::TRI_3);
+
       // Calculate dual nodal volumes.
-      ComputeNodalVolumeElemAlg dnvElemAlgorithm(
+      mare::ComputeNodalVolumeDriver dnvDriver(
         bulk,
+        dualNodalVolume);
+
+      dnvDriver.add_algorithm<mare::ComputeNodalVolumeElemAlg>(
+        intAlgType,
         &tet4Part,
         *coordinates,
         dualNodalVolume);
-      dnvElemAlgorithm.execute();
+     
+      dnvDriver.execute();
 
-      // Construct the nodal-gradient algorithm.
-      ComputeNodalGradScalarScvElemAlg gradElemAlgorithm(
+      // Calculate the nodal gradient from the interior elements and the
+      // boundary faces.
+      mare::ComputeNodalGradScalarDriver gradDriver(
         bulk,
+        gradTemperature);
+
+      gradDriver.add_algorithm<mare::ComputeNodalGradScalarScsElemAlg>(
+        intAlgType,
         &tet4Part,
         *coordinates,
         dualNodalVolume,
         temperature,
         gradTemperature);
-      gradElemAlgorithm.execute();
+        
+      gradDriver.add_algorithm<mare::ComputeNodalGradScalarScsBoundaryAlg>(
+        bcAlgType,
+        &tri3Part,
+        *coordinates,
+        dualNodalVolume,
+        temperature,
+        gradTemperature);
+  
+      gradDriver.execute();
 
       // Synchronize before host-side inspection.
       gradTemperature.sync_to_host();
@@ -178,7 +209,7 @@ main(int argc, char** argv)
       // operation and does not benefit materially from
       // device-side execution.
       //=============================================
-      
+
       stk::mesh::Selector checkSelector =
         metaData.locally_owned_part()
         & stk::mesh::selectField(temperature);
@@ -192,9 +223,9 @@ main(int argc, char** argv)
                              stk::ngp::HostSpace>();
 
       double l_error = 0.0;
-      
+
       for (stk::mesh::Bucket* bucket : checkBuckets) {
-          
+        
         for (size_t i = 0; i < bucket->size(); ++i) {
           
           stk::mesh::Entity node = (*bucket)[i];
@@ -202,7 +233,7 @@ main(int argc, char** argv)
           auto grad = gradTemperatureData.entity_values(node);
           
           double error = 0.0;
-          for (int dim = 0; dim < nDim; ++dim) {
+          for (unsigned int dim = 0; dim < nDim; ++dim) {
             error = std::max(error,
                              std::abs(grad(stk::mesh::ComponentIdx(dim)) - ax[dim]));
           }
@@ -222,10 +253,10 @@ main(int argc, char** argv)
       const double tolerance = 1.0e-10;
       
       const bool passed = g_error <= tolerance;
-
+      
       if (myRank == 0) {
         std::cout << std::setprecision(12)
-                  << "\nGradTempSCV unit test\n"
+                  << "\nGradTempSCS unit test\n"
                   << "-----------------------\n"
                   << "Absolute error:  " << g_error << "\n"
                   << "Tolerance:       " << tolerance << "\n"

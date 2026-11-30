@@ -2,6 +2,8 @@
 #include "ComputeNodalGradScalarScsElemAlg.h"
 #include "ComputeNodalGradScalarScsBoundaryAlg.h"
 #include "ComputeNodalVolumeElemAlg.h"
+#include "ComputeNodalVolumeDriver.h"
+#include "ComputeNodalGradScalarDriver.h"
 
 #include <Kokkos_Core.hpp>
 
@@ -24,7 +26,6 @@
 #include <cmath>
 #include <algorithm>
 #include <string>
-
 
 int
 main(int argc, char** argv)
@@ -170,7 +171,7 @@ main(int argc, char** argv)
           auto temp = ngpTemperature(node);
           
           double sum = T0;
-          for (int dim = 0; dim < nDim; ++dim) {
+          for (unsigned int dim = 0; dim < nDim; ++dim) {
             sum += ax[dim] * xyz[dim];
           }
           
@@ -179,65 +180,77 @@ main(int argc, char** argv)
 
         // Mark device-side temperature updates for subsequent synchronization.
         ngpTemperature.modify_on_device();
+
+        //==============================================================
+        // Two types of Algorithm: Interior and boundary (wall)
+        //==============================================================
+        
+        const mare::AlgorithmType intAlgType = mare::INTERIOR;
+        const mare::AlgorithmType bcAlgType = mare::WALL;
         
         //==============================================================
         // Interior Algorithms operates on Tet4 elements; boundary Tri3
         //==============================================================
 
-	stk::mesh::Part& tet4Part =
-	  metaData.get_topology_root_part(
-           stk::topology::TETRAHEDRON_4);
-
-        stk::mesh::Part& tri3Part =
-	  metaData.get_topology_root_part(
-           stk::topology::TRI_3);
-
-	// Construct the nodal-gradient algorithm.
-	ComputeNodalVolumeElemAlg dnvElemAlgorithm(
+        stk::mesh::Part* interiorPart = metaData.get_part("block_1");
+        
+        // Calculate dual nodal volumes.
+        mare::ComputeNodalVolumeDriver dnvDriver(
           bulk,
-	  &tet4Part,
-	  *coordinates,
-	  dualNodalVolume);
-	
-	// Execute the CVFEM calculation.
-        // ElemAlg owns zeroing of the fields.
-        dnvElemAlgorithm.execute();
-         
-	// Construct the nodal-gradient algorithm.
-	ComputeNodalGradScalarScvElemAlg gradElemAlgorithm(
-          bulk,
-	  &tet4Part,
-	  *coordinates,
-	  dualNodalVolume,
-	  temperature,
-	  gradTemperature);
-	
-	// Execute the CVFEM calculation.
-        // ElemAlg owns zeroing of the fields
-	gradElemAlgorithm.execute();
+          dualNodalVolume);
 
-        // Construct the nodal-gradient SCS algorithm.
-	ComputeNodalGradScalarScsElemAlg gradScsElemAlgorithm(
-          bulk,
-	  &tet4Part,
-	  *coordinates,
-	  dualNodalVolume,
-	  temperature,
-	  gradTemperatureScs);
-	
-	// Execute the CVFEM calculation.
-        // ElemAlg owns zeroing of the fields
-	gradScsElemAlgorithm.execute();
+        dnvDriver.add_algorithm<mare::ComputeNodalVolumeElemAlg>(
+          intAlgType,
+          interiorPart,
+          *coordinates,
+          dualNodalVolume);
 
-        // Construct the nodal-gradient algorithm (boundary).
-        ComputeNodalGradScalarScsBoundaryAlg gradBoundaryAlgorithm(
+        dnvDriver.execute();
+
+        // Calculate the nodal gradient (SCV).
+        mare::ComputeNodalGradScalarDriver gradDriver(
           bulk,
-          &tri3Part,
+          gradTemperature);
+
+        gradDriver.add_algorithm<mare::ComputeNodalGradScalarScvElemAlg>(
+          intAlgType,
+          interiorPart,
+          *coordinates,
+          dualNodalVolume,
+          temperature,
+          gradTemperature);
+
+        gradDriver.execute();
+
+        // Calculate the nodal gradient (SCS) from the interior elements and the
+        // boundary faces.
+        mare::ComputeNodalGradScalarDriver gradScsDriver(
+          bulk,
+          gradTemperatureScs);
+
+        gradScsDriver.add_algorithm<mare::ComputeNodalGradScalarScsElemAlg>(
+          intAlgType,
+          interiorPart,
           *coordinates,
           dualNodalVolume,
           temperature,
           gradTemperatureScs);
-        gradBoundaryAlgorithm.execute();
+
+        // add all of the wall parts
+        for (const std::string& name : {"surface_1", "surface_2", "surface_3", "surface_4", "surface_5", "surface_6"}) {
+          stk::mesh::Part* boundaryPart = metaData.get_part(name);
+          
+          // proceed: the first surface builds the wall algorithm, the rest add their part
+          gradScsDriver.add_algorithm<mare::ComputeNodalGradScalarScsBoundaryAlg>(
+            bcAlgType,
+            boundaryPart,
+            *coordinates,
+            dualNodalVolume,
+            temperature,
+            gradTemperatureScs);
+        }
+
+        gradScsDriver.execute();
 
         //=============================================
         // Sync all modified fields to prepare for output
@@ -310,7 +323,7 @@ main(int argc, char** argv)
             auto grad = gradTemperatureData.entity_values(node);
             
             double error = 0.0;
-            for (int dim = 0; dim < nDim; ++dim) {
+            for (unsigned int dim = 0; dim < nDim; ++dim) {
               error = std::max(error,
                                std::abs(grad(stk::mesh::ComponentIdx(dim)) - ax[dim]));
             }

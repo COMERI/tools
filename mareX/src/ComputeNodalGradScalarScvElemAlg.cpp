@@ -1,4 +1,4 @@
-#include "ComputeNodalGradScalarScsElemAlg.h"
+#include "ComputeNodalGradScalarScvElemAlg.h"
 
 #include <Kokkos_Core.hpp>
 
@@ -11,8 +11,8 @@
 #include <stk_mesh/base/NgpTypes.hpp>
 #include <stk_mesh/base/NgpFieldBLAS.hpp>
 
-namespace
-{
+namespace mare{
+namespace{
 
 using ExecSpace = stk::ngp::ExecSpace;
 using DeviceSpace = stk::ngp::DeviceSpace;
@@ -40,18 +40,18 @@ void compute_element_gradient(
   const std::size_t coordinatesBytes =
     Element::coordinates_scratch_size();
 
-  const std::size_t areaVecBytes =
-    Element::area_vec_scratch_size();
+  const std::size_t dndxBytes =
+    Element::dndx_scratch_size();
 
-  const std::size_t shapeFcnBytes =
-    Element::shape_fcn_scratch_size();
-
+  const std::size_t scvVolumeBytes =
+    Element::scv_volume_scratch_size();
+  
   double* ptr =
     static_cast<double*>(
       team.thread_scratch(0).get_shmem(
         coordinatesBytes +
-        areaVecBytes +
-        shapeFcnBytes));
+        dndxBytes +
+        scvVolumeBytes));
 
   // Map scratch memory to the element data structures.
   typename Element::CoordinatesView coordinates(
@@ -61,22 +61,18 @@ void compute_element_gradient(
 
   ptr += coordinatesBytes / sizeof(double);
 
-  typename Element::AreaVecView areaVec(
+  typename Element::DndxView dndx(
     ptr,
-    Element::numScsIp,
+    Element::numScvIp,
+    Element::nodesPerElement,
     Element::spatialDim);
   
-  ptr += areaVecBytes / sizeof(double);
+  ptr += dndxBytes / sizeof(double);
 
-  typename Element::ShapeFcnView shapeFcn(
+  typename Element::ScvVolumeView scvVolume(
     ptr,
-    Element::numScsIp,
-    Element::nodesPerElement);
+    Element::numScvIp);
 
-  // The shape functions at the SCS integration points do not depend on the
-  // element, so they are filled once per thread.
-  Element::shape_fcn(shapeFcn);
-  
   Kokkos::parallel_for(
     Kokkos::TeamThreadRange(team, 0_entity, numElements),
     [&](const stk::mesh::EntityIdx elem)
@@ -117,31 +113,30 @@ void compute_element_gradient(
       }
 
       // Compute element geometry.
+      Element::grad_op(coordinates,
+                       dndx);
+
       Element::determinant(coordinates,
-                           areaVec);
+                           scvVolume);
 
       // Accumulate the element contribution at each
-      // SCS integration point.
+      // SCV integration point.
       double localGradient[Element::nodesPerElement][Element::spatialDim] = {};
-  
-      for (int ip = 0; ip < Element::numScsIp; ++ip) {
 
-        // left/right nodes
-        const int nodeL = Element::lrscv(ip, 0);
-        const int nodeR = Element::lrscv(ip, 1);
+      for (int ip = 0; ip < Element::numScvIp; ++ip) {
+
+        const int node = Element::ip_node(ip);
+        const double weight = scvVolume(ip) * invDualNodalVolume[node];
         
-        const double weightL = invDualNodalVolume[nodeL];
-        const double weightR = invDualNodalVolume[nodeR];
-        
-        double tScsIp = 0.0;
-        for (int  ic = 0; ic < Element::nodesPerElement; ++ic) {
-          tScsIp += scalarQ[ic] * shapeFcn(ip, ic);
-        }
- 
         for (int dim = 0; dim < Element::spatialDim; ++dim) {
-          const double tScsIpAreaVec = tScsIp * areaVec(ip, dim); 
-          localGradient[nodeL][dim] += tScsIpAreaVec * weightL;
-          localGradient[nodeR][dim] -= tScsIpAreaVec * weightR;
+          double gradient = 0.0;
+          for (int j = 0; j < Element::nodesPerElement; ++j) {
+            gradient +=
+              scalarQ[j] *
+              dndx(ip, j, dim);
+          }
+          
+          localGradient[node][dim] += gradient * weight;
         }
       }
 
@@ -149,7 +144,7 @@ void compute_element_gradient(
       // nodal gradient field.
       for (int node = 0; node < Element::nodesPerElement; ++node) {
         auto grad = gradScalarQData.entity_values(nodes[node]);
-        
+
         for (int dim = 0; dim < Element::spatialDim; ++dim) {
           Kokkos::atomic_add(&grad(stk::mesh::ComponentIdx(dim)),
                              localGradient[node][dim]);
@@ -157,12 +152,12 @@ void compute_element_gradient(
       }
     });
 }
-  
+
 } // namespace
 
 
-ComputeNodalGradScalarScsElemAlg::
-ComputeNodalGradScalarScsElemAlg(
+ComputeNodalGradScalarScvElemAlg::
+ComputeNodalGradScalarScvElemAlg(
   stk::mesh::BulkData& bulk,
   stk::mesh::Part* part,
   stk::mesh::Field<double>& coordinates,
@@ -179,14 +174,9 @@ ComputeNodalGradScalarScsElemAlg(
 }
 
 void
-ComputeNodalGradScalarScsElemAlg::execute()
+ComputeNodalGradScalarScvElemAlg::execute()
 {
-  stk::mesh::NgpMesh& ngpMesh =
-    stk::mesh::get_updated_ngp_mesh(bulk_);
-
   stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-  
-  const unsigned nDim = metaData.spatial_dimension();
   
   // Select locally owned elements belonging to all parts
   // associated with this algorithm.
@@ -194,37 +184,21 @@ ComputeNodalGradScalarScsElemAlg::execute()
     metaData.locally_owned_part()
     & stk::mesh::selectUnion(partVec_);
 
-  // Select all nodes on which gradScalarQ is defined.
-  // Do not restrict this selector to locally owned nodes.
-  stk::mesh::Selector s_all_nodes =
-    stk::mesh::selectUnion(partVec_)
-    & stk::mesh::selectField(gradScalarQ_);
-
-  // Initialize the output field on execution space
-  stk::mesh::field_fill<DeviceSpace>(
-    0.0,
-    gradScalarQ_,
-    s_all_nodes);
-  
   // Tet4 elements (add more topos if needed)
   stk::mesh::Selector s_tet4 =
     s_locally_owned_union
     & metaData.get_topology_root_part(
         stk::topology::TETRAHEDRON_4);
 
-  execute_element<cvfem::Tet4SCSElement>(s_tet4);
+  execute_element<cvfem::Tet4SCVElement>(s_tet4);
 
-  // Sum contributions across shared nodes using device execution space.
-  stk::mesh::parallel_sum<DeviceSpace>(bulk_,
-                                       {&gradScalarQ_});
-  
   // Computed field current in device memory; synchronize to host only for I/O.
 }
 
 
 template <typename Element>
 void
-ComputeNodalGradScalarScsElemAlg::execute_element(
+ComputeNodalGradScalarScvElemAlg::execute_element(
   const stk::mesh::Selector& selector)
 {
   // Update the NGP mesh.
@@ -237,16 +211,16 @@ ComputeNodalGradScalarScsElemAlg::execute_element(
       stk::mesh::ReadOnly,
       DeviceSpace>();
 
-  auto dualNodalVolumeData =
-    dualNodalVolume_.data<
-      stk::mesh::ReadOnly,
-      DeviceSpace>();
-
   auto scalarQData =
     scalarQ_.data<
       stk::mesh::ReadOnly,
       DeviceSpace>();
   
+  auto dualNodalVolumeData =
+    dualNodalVolume_.data<
+      stk::mesh::ReadOnly,
+      DeviceSpace>();
+
   // Output field is read-write.
   auto gradScalarQData =
     gradScalarQ_.data<
@@ -265,8 +239,8 @@ ComputeNodalGradScalarScsElemAlg::execute_element(
   // Allocate only the scratch required by this algorithm.
   const std::size_t scratchBytes =
     Element::coordinates_scratch_size()
-    + Element::area_vec_scratch_size()
-    + Element::shape_fcn_scratch_size();
+    + Element::dndx_scratch_size()
+    + Element::scv_volume_scratch_size();
 
   // One team corresponds to one bucket.
   Kokkos::parallel_for(
@@ -296,6 +270,8 @@ ComputeNodalGradScalarScsElemAlg::execute_element(
 
 // Explicit template instantiations.
 template void
-ComputeNodalGradScalarScsElemAlg::execute_element<
-  cvfem::Tet4SCSElement>(
+ComputeNodalGradScalarScvElemAlg::execute_element<
+  cvfem::Tet4SCVElement>(
     const stk::mesh::Selector& selector);
+
+} // namespace mare 

@@ -1,5 +1,6 @@
 
 #include "ComputeNodalVolumeElemAlg.h"
+#include "ComputeNodalVolumeDriver.h"
 
 #include <Kokkos_Core.hpp>
 
@@ -39,8 +40,11 @@ main(int argc, char** argv)
 
     // Read the mesh.
     std::string meshFile =
-      std::string(CVFEM_SOURCE_DIR) + "/mesh/3d_tet4_taylor_green_0p4.exo";
-    
+      std::string(MARE_SOURCE_DIR) + "/mesh/3d_tet4_taylor_green_0p4.exo";
+
+    // type(s) of algorithm(s)
+    const mare::AlgorithmType intAlgType = mare::INTERIOR;
+
     stk::io::StkMeshIoBroker io(comm);
 
     io.add_mesh_database(
@@ -86,13 +90,17 @@ main(int argc, char** argv)
           stk::topology::TETRAHEDRON_4);
 
       // Calculate dual nodal volumes.
-      ComputeNodalVolumeElemAlg dnvElemAlgorithm(
+      mare::ComputeNodalVolumeDriver dnvDriver(
         bulk,
+        dualNodalVolume);
+      
+      dnvDriver.add_algorithm<mare::ComputeNodalVolumeElemAlg>(
+        intAlgType,
         &tet4Part,
         *coordinates,
         dualNodalVolume);
-
-      dnvElemAlgorithm.execute();
+      
+      dnvDriver.execute();
 
       // Synchronize before host-side inspection.
       dualNodalVolume.sync_to_host();
