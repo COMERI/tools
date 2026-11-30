@@ -85,9 +85,6 @@ main(int argc, char** argv)
         result = 1;
       }
       else {
-
-        // Synchronize mesh coordinates to the execution space.
-        coordinates->sync_to_device();
  
         // Declare the nodal temperature field.
         stk::mesh::Field<double>& temperature =
@@ -298,7 +295,7 @@ main(int argc, char** argv)
         // device-side execution.
         //=============================================
                
-        double maxError = 0.0;
+        double maxError[2] ={};
         unsigned long numNodes = 0;
         
         stk::mesh::Selector checkSelector =
@@ -312,6 +309,10 @@ main(int argc, char** argv)
         auto gradTemperatureData =
           gradTemperature.data<stk::mesh::ReadOnly,
                                stk::ngp::HostSpace>();
+
+        auto gradTemperatureScsData =
+          gradTemperatureScs.data<stk::mesh::ReadOnly,
+                                  stk::ngp::HostSpace>();
         
         for (stk::mesh::Bucket* bucket : checkBuckets) {
           
@@ -319,25 +320,29 @@ main(int argc, char** argv)
             
             stk::mesh::Entity node = (*bucket)[i];
 
-            auto grad = gradTemperatureData.entity_values(node);
+            auto gradSCV = gradTemperatureData.entity_values(node);
+            auto gradSCS = gradTemperatureScsData.entity_values(node);
             
-            double error = 0.0;
+            double error[2] ={};
             for (unsigned int dim = 0; dim < nDim; ++dim) {
-              error = std::max(error,
-                               std::abs(grad(stk::mesh::ComponentIdx(dim)) - ax[dim]));
+              error[0] = std::max(error[0],
+                                  std::abs(gradSCV(stk::mesh::ComponentIdx(dim)) - ax[dim]));
+              error[1] = std::max(error[1],
+                                  std::abs(gradSCS(stk::mesh::ComponentIdx(dim)) - ax[dim]));
             }
             
-            maxError = std::max(maxError, error);
+            maxError[0] = std::max(maxError[0], error[0]);
+            maxError[1] = std::max(maxError[1], error[1]);
             ++numNodes;
           }
         }
         
         // Reduce the error across MPI ranks.
-        double globalMaxError = 0.0;
+        double globalMaxError[2] = {};
 	stk::all_reduce_max(comm,
-			    &maxError,
-			    &globalMaxError,
-			    1);
+			    &maxError[0],
+			    &globalMaxError[0],
+			    2);
 	
 	unsigned long globalNumNodes = 0;
 	stk::all_reduce_sum(comm,
@@ -350,8 +355,8 @@ main(int argc, char** argv)
 	  
 	  std::cout
 	    << "\n"
-	    << "CVFEM nodal temperature-gradient test\n"
-	    << "--------------------------------------\n"
+	    << "CVFEM nodal temperature-gradient SCV/SCS test\n"
+	    << "---------------------------------------------\n"
 	    << "Temperature:\n"
 	    << "  T = "
 	    << T0
@@ -374,8 +379,10 @@ main(int argc, char** argv)
 	  
 	  std::cout
 	    << std::setprecision(12)
-	    << "Maximum error: "
-	    << globalMaxError
+	    << "Maximum error SCV/SCS: "
+	    << globalMaxError[0]
+            << "/"
+            << globalMaxError[1]
 	    << "\n\n";
 	  
 	  std::cout
