@@ -75,9 +75,6 @@ main(int argc, char** argv)
           stk::topology::NODE_RANK,
           "coordinates");
 
-      // Synchronize mesh coordinates to the execution space.
-      coordinates->sync_to_device();
- 
       if (coordinates == nullptr) {
 
         if (myRank == 0) {
@@ -89,6 +86,9 @@ main(int argc, char** argv)
       }
       else {
 
+        // Synchronize mesh coordinates to the execution space.
+        coordinates->sync_to_device();
+ 
         // Declare the nodal temperature field.
         stk::mesh::Field<double>& temperature =
           metaData.declare_field<double>(

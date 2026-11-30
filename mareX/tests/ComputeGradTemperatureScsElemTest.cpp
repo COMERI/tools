@@ -73,6 +73,9 @@ main(int argc, char** argv)
     }
     else {
 
+      // Synchronize mesh coordinates to the execution space.
+      coordinates->sync_to_device();
+ 
       // Declare the nodal dual-volume field; place it on the mesh
       stk::mesh::Field<double>& dualNodalVolume =
         metaData.declare_field<double>(
