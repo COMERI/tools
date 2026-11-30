@@ -1,4 +1,4 @@
-#include "ComputeNodalGradTemperatureScsElemAlg.h"
+#include "ComputeNodalGradScalarScsElemAlg.h"
 
 #include <Kokkos_Core.hpp>
 
@@ -27,8 +27,8 @@ void compute_element_gradient(
   const stk::mesh::NgpMesh& ngpMesh,
   const auto& coordinatesData,
   const auto& dualNodalVolumeData,
-  const auto& temperatureData,
-  auto& gradTemperatureData,
+  const auto& scalarQData,
+  auto& gradScalarQData,
   const unsigned bucketId)
 {
   // Number of elements in this element-rank bucket.
@@ -94,7 +94,7 @@ void compute_element_gradient(
       double invDualNodalVolume[
         Element::nodesPerElement];
 
-      double temperature[
+      double scalarQ[
         Element::nodesPerElement];
 
       for (int node = 0; node < Element::nodesPerElement; ++node) {
@@ -111,9 +111,9 @@ void compute_element_gradient(
           dualNodalVolumeData.entity_values(nodes[node]);
         invDualNodalVolume[node] = 1.0 / dnv(0_comp);
 
-        auto temp =
-          temperatureData.entity_values(nodes[node]);
-        temperature[node] = temp(0_comp);
+        auto sq =
+          scalarQData.entity_values(nodes[node]);
+        scalarQ[node] = sq(0_comp);
       }
 
       // Compute element geometry.
@@ -127,19 +127,19 @@ void compute_element_gradient(
       for (int ip = 0; ip < Element::numScsIp; ++ip) {
 
         // left/right nodes
-        const int nodeL = Element::lrscv(ip,0);
-        const int nodeR = Element::lrscv(ip,1);
+        const int nodeL = Element::lrscv(ip, 0);
+        const int nodeR = Element::lrscv(ip, 1);
         
         const double weightL = invDualNodalVolume[nodeL];
         const double weightR = invDualNodalVolume[nodeR];
         
         double tScsIp = 0.0;
         for (int  ic = 0; ic < Element::nodesPerElement; ++ic) {
-          tScsIp += temperature[ic] * shapeFcn(ip,ic);
+          tScsIp += scalarQ[ic] * shapeFcn(ip, ic);
         }
  
         for (int dim = 0; dim < Element::spatialDim; ++dim) {
-          const double tScsIpAreaVec = tScsIp * areaVec(ip,dim); 
+          const double tScsIpAreaVec = tScsIp * areaVec(ip, dim); 
           localGradient[nodeL][dim] += tScsIpAreaVec * weightL;
           localGradient[nodeR][dim] -= tScsIpAreaVec * weightR;
         }
@@ -148,7 +148,7 @@ void compute_element_gradient(
       // Accumulate the element contribution into the
       // nodal gradient field.
       for (int node = 0; node < Element::nodesPerElement; ++node) {
-        auto grad = gradTemperatureData.entity_values(nodes[node]);
+        auto grad = gradScalarQData.entity_values(nodes[node]);
         
         for (int dim = 0; dim < Element::spatialDim; ++dim) {
           Kokkos::atomic_add(&grad(stk::mesh::ComponentIdx(dim)),
@@ -161,25 +161,25 @@ void compute_element_gradient(
 } // namespace
 
 
-ComputeNodalGradTemperatureScsElemAlg::
-ComputeNodalGradTemperatureScsElemAlg(
+ComputeNodalGradScalarScsElemAlg::
+ComputeNodalGradScalarScsElemAlg(
   stk::mesh::BulkData& bulk,
   stk::mesh::Part* part,
   stk::mesh::Field<double>& coordinates,
   stk::mesh::Field<double>& dualNodalVolume,
-  stk::mesh::Field<double>& temperature,
-  stk::mesh::Field<double>& gradTemperature)
+  stk::mesh::Field<double>& scalarQ,
+  stk::mesh::Field<double>& gradScalarQ)
   : bulk_(bulk),
     coordinates_(coordinates),
     dualNodalVolume_(dualNodalVolume),
-    temperature_(temperature),
-    gradTemperature_(gradTemperature)
+    scalarQ_(scalarQ),
+    gradScalarQ_(gradScalarQ)
 {
   partVec_.push_back(part);
 }
 
 void
-ComputeNodalGradTemperatureScsElemAlg::execute()
+ComputeNodalGradScalarScsElemAlg::execute()
 {
   stk::mesh::NgpMesh& ngpMesh =
     stk::mesh::get_updated_ngp_mesh(bulk_);
@@ -194,16 +194,16 @@ ComputeNodalGradTemperatureScsElemAlg::execute()
     metaData.locally_owned_part()
     & stk::mesh::selectUnion(partVec_);
 
-  // Select all nodes on which gradTemperature is defined.
+  // Select all nodes on which gradScalarQ is defined.
   // Do not restrict this selector to locally owned nodes.
   stk::mesh::Selector s_all_nodes =
     stk::mesh::selectUnion(partVec_)
-    & stk::mesh::selectField(gradTemperature_);
+    & stk::mesh::selectField(gradScalarQ_);
 
   // Initialize the output field on execution space
   stk::mesh::field_fill<DeviceSpace>(
     0.0,
-    gradTemperature_,
+    gradScalarQ_,
     s_all_nodes);
   
   // Tet4 elements (add more topos if needed)
@@ -216,7 +216,7 @@ ComputeNodalGradTemperatureScsElemAlg::execute()
 
   // Sum contributions across shared nodes using device execution space.
   stk::mesh::parallel_sum<DeviceSpace>(bulk_,
-                                       {&gradTemperature_});
+                                       {&gradScalarQ_});
   
   // Computed field current in device memory; synchronize to host only for I/O.
 }
@@ -224,7 +224,7 @@ ComputeNodalGradTemperatureScsElemAlg::execute()
 
 template <typename Element>
 void
-ComputeNodalGradTemperatureScsElemAlg::execute_element(
+ComputeNodalGradScalarScsElemAlg::execute_element(
   const stk::mesh::Selector& selector)
 {
   // Update the NGP mesh.
@@ -242,14 +242,14 @@ ComputeNodalGradTemperatureScsElemAlg::execute_element(
       stk::mesh::ReadOnly,
       DeviceSpace>();
 
-  auto temperatureData =
-    temperature_.data<
+  auto scalarQData =
+    scalarQ_.data<
       stk::mesh::ReadOnly,
       DeviceSpace>();
   
   // Output field is read-write.
-  auto gradTemperatureData =
-    gradTemperature_.data<
+  auto gradScalarQData =
+    gradScalarQ_.data<
       stk::mesh::ReadWrite,
       DeviceSpace>();
 
@@ -288,14 +288,14 @@ ComputeNodalGradTemperatureScsElemAlg::execute_element(
         ngpMesh,
         coordinatesData,
         dualNodalVolumeData,
-        temperatureData,
-        gradTemperatureData,
+        scalarQData,
+        gradScalarQData,
         bucketId);
     });
 }
 
 // Explicit template instantiations.
 template void
-ComputeNodalGradTemperatureScsElemAlg::execute_element<
+ComputeNodalGradScalarScsElemAlg::execute_element<
   cvfem::Tet4SCSElement>(
     const stk::mesh::Selector& selector);

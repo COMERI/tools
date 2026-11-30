@@ -1,5 +1,6 @@
-#include "ComputeNodalGradTemperatureElemAlg.h"
-#include "ComputeNodalGradTemperatureScsElemAlg.h"
+#include "ComputeNodalGradScalarScvElemAlg.h"
+#include "ComputeNodalGradScalarScsElemAlg.h"
+#include "ComputeNodalGradScalarScsBoundaryAlg.h"
 #include "ComputeNodalVolumeElemAlg.h"
 
 #include <Kokkos_Core.hpp>
@@ -179,13 +180,17 @@ main(int argc, char** argv)
         // Mark device-side temperature updates for subsequent synchronization.
         ngpTemperature.modify_on_device();
         
-        //=============================================
-        // Algorithms operates on Tet4 elements.
-        //=============================================
+        //==============================================================
+        // Interior Algorithms operates on Tet4 elements; boundary Tri3
+        //==============================================================
 
 	stk::mesh::Part& tet4Part =
 	  metaData.get_topology_root_part(
            stk::topology::TETRAHEDRON_4);
+
+        stk::mesh::Part& tri3Part =
+	  metaData.get_topology_root_part(
+           stk::topology::TRI_3);
 
 	// Construct the nodal-gradient algorithm.
 	ComputeNodalVolumeElemAlg dnvElemAlgorithm(
@@ -199,7 +204,7 @@ main(int argc, char** argv)
         dnvElemAlgorithm.execute();
          
 	// Construct the nodal-gradient algorithm.
-	ComputeNodalGradTemperatureElemAlg gradElemAlgorithm(
+	ComputeNodalGradScalarScvElemAlg gradElemAlgorithm(
           bulk,
 	  &tet4Part,
 	  *coordinates,
@@ -211,8 +216,8 @@ main(int argc, char** argv)
         // ElemAlg owns zeroing of the fields
 	gradElemAlgorithm.execute();
 
-        // Construct the nodal-gradient algorithm.
-	ComputeNodalGradTemperatureScsElemAlg gradScsElemAlgorithm(
+        // Construct the nodal-gradient SCS algorithm.
+	ComputeNodalGradScalarScsElemAlg gradScsElemAlgorithm(
           bulk,
 	  &tet4Part,
 	  *coordinates,
@@ -223,6 +228,16 @@ main(int argc, char** argv)
 	// Execute the CVFEM calculation.
         // ElemAlg owns zeroing of the fields
 	gradScsElemAlgorithm.execute();
+
+        // Construct the nodal-gradient algorithm (boundary).
+        ComputeNodalGradScalarScsBoundaryAlg gradBoundaryAlgorithm(
+          bulk,
+          &tri3Part,
+          *coordinates,
+          dualNodalVolume,
+          temperature,
+          gradTemperatureScs);
+        gradBoundaryAlgorithm.execute();
 
         //=============================================
         // Sync all modified fields to prepare for output

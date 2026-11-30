@@ -172,6 +172,42 @@ void tet4_shape_functions(
   shape[3] = zeta;
 }
 
+// Area vector of a flat tri3 face: 1/2 (x1 - x0) x (x2 - x0). `coordinates` is
+// indexed as coordinates(node, dim).
+//
+// The area vector follows the right-hand rule on the node order: it points
+// toward the viewer who sees the nodes 0 -> 1 -> 2 run counterclockwise.
+KOKKOS_INLINE_FUNCTION
+void tri3_area_vector(
+  const auto& coordinates,
+  double areav[3])
+{
+  double a[3];
+  double b[3];
+
+  for (int dim = 0; dim < 3; ++dim) {
+    a[dim] = coordinates(1, dim) - coordinates(0, dim);
+    b[dim] = coordinates(2, dim) - coordinates(0, dim);
+  }
+
+  areav[0] = 0.5 * (a[1] * b[2] - a[2] * b[1]);
+  areav[1] = 0.5 * (a[2] * b[0] - a[0] * b[2]);
+  areav[2] = 0.5 * (a[0] * b[1] - a[1] * b[0]);
+}
+
+// Shape functions of the linear tri at the reference point (xi, eta):
+//   N0 = 1 - xi - eta,  N1 = xi,  N2 = eta.
+KOKKOS_INLINE_FUNCTION
+void tri3_shape_functions(
+  const double xi,
+  const double eta,
+  double shape[3])
+{
+  shape[0] = 1.0 - xi - eta;
+  shape[1] = xi;
+  shape[2] = eta;
+}
+
 } // namespace detail
 
 } // namespace cvfem
