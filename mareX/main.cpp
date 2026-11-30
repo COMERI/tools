@@ -75,6 +75,9 @@ main(int argc, char** argv)
           stk::topology::NODE_RANK,
           "coordinates");
 
+      // Synchronize mesh coordinates to the execution space.
+      coordinates->sync_to_device();
+ 
       if (coordinates == nullptr) {
 
         if (myRank == 0) {
@@ -101,7 +104,7 @@ main(int argc, char** argv)
             stk::topology::NODE_RANK,
             "scv_grad_temperature");
 
-        // and put it on the mesh
+        // ... and put it on the mesh
         stk::mesh::put_field_on_entire_mesh(
           gradTemperature,
           metaData.spatial_dimension());
@@ -112,7 +115,7 @@ main(int argc, char** argv)
             stk::topology::NODE_RANK,
             "scs_grad_temperature");
 
-        // and put it on the mesh
+        // ... and put it on the mesh
         stk::mesh::put_field_on_entire_mesh(
           gradTemperatureScs,
           metaData.spatial_dimension());
@@ -138,15 +141,14 @@ main(int argc, char** argv)
         const unsigned nDim = metaData.spatial_dimension();
         
         // extract fields
-        auto& ngpCoordinates =
-          stk::mesh::get_updated_ngp_field<double>(*coordinates);
-        
-        auto& ngpTemperature =
-          stk::mesh::get_updated_ngp_field<double>(temperature);
+        auto coordinatesData =
+          coordinates->data<stk::mesh::ReadOnly,
+                            stk::ngp::DeviceSpace>();
 
-        // Synchronize mesh coordinates to the execution space.
-        ngpCoordinates.sync_to_device();
- 
+        auto temperatureData =
+          temperature.data<stk::mesh::OverwriteAll,
+                           stk::ngp::DeviceSpace>();
+
         // Define the linear temperature field:
         //   T(x,y,z) = T0 + ax*x + ay*y + az*z
         //
@@ -167,19 +169,16 @@ main(int argc, char** argv)
                                        nodeSelector,
                                        KOKKOS_LAMBDA(const stk::mesh::FastMeshIndex& node)
         {
-          auto xyz = ngpCoordinates(node);
-          auto temp = ngpTemperature(node);
+          auto coords = coordinatesData.entity_values(node);
+          auto temp = temperatureData.entity_values(node);
           
           double sum = T0;
           for (unsigned int dim = 0; dim < nDim; ++dim) {
-            sum += ax[dim] * xyz[dim];
+            sum += ax[dim] * coords(stk::mesh::ComponentIdx(dim));
           }
           
-          temp[0] = sum;
+          temp(0_comp) = sum;
         });
-
-        // Mark device-side temperature updates for subsequent synchronization.
-        ngpTemperature.modify_on_device();
 
         //==============================================================
         // Two types of Algorithm: Interior and boundary (wall)
