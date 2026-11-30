@@ -1,5 +1,6 @@
 #include "ComputeNodalVolumeElemAlg.h"
-#include "ComputeNodalGradTemperatureScsElemAlg.h"
+#include "ComputeNodalGradScalarScsElemAlg.h"
+#include "ComputeNodalGradScalarScsBoundaryAlg.h"
 
 #include <Kokkos_Core.hpp>
 
@@ -151,6 +152,11 @@ main(int argc, char** argv)
         metaData.get_topology_root_part(
           stk::topology::TETRAHEDRON_4);
 
+      // Selectr Tri3 elements
+      stk::mesh::Part& tri3Part =
+	metaData.get_topology_root_part(
+          stk::topology::TRI_3);
+
       // Calculate dual nodal volumes.
       ComputeNodalVolumeElemAlg dnvElemAlgorithm(
         bulk,
@@ -159,8 +165,8 @@ main(int argc, char** argv)
         dualNodalVolume);
       dnvElemAlgorithm.execute();
 
-      // Construct the nodal-gradient algorithm.
-      ComputeNodalGradTemperatureScsElemAlg gradElemAlgorithm(
+      // Construct the nodal-gradient algorithm (interior elements).
+      ComputeNodalGradScalarScsElemAlg gradElemAlgorithm(
         bulk,
         &tet4Part,
         *coordinates,
@@ -169,8 +175,16 @@ main(int argc, char** argv)
         gradTemperature);
       gradElemAlgorithm.execute();
 
-      // TBD: Add boundary contribution....
-      
+      // Construct the nodal-gradient algorithm (boundary).
+      ComputeNodalGradScalarScsBoundaryAlg gradBoundaryAlgorithm(
+        bulk,
+        &tri3Part,
+        *coordinates,
+        dualNodalVolume,
+        temperature,
+        gradTemperature);
+      gradBoundaryAlgorithm.execute();
+
       // Synchronize before host-side inspection.
       gradTemperature.sync_to_host();
 
@@ -181,18 +195,9 @@ main(int argc, char** argv)
       // device-side execution.
       //=============================================
 
-      // TBD: For now, remove boundary nodes until boundary contribution is complete
-      stk::mesh::PartVector boundaryParts;
-      for (const std::string& name : {"surface_1", "surface_2", "surface_3", "surface_4", "surface_5", "surface_6"}) {
-        stk::mesh::Part* p = metaData.get_part(name);
-        if (p != nullptr)
-          boundaryParts.push_back(p);
-      }
-
       stk::mesh::Selector checkSelector =
         metaData.locally_owned_part()
-        & stk::mesh::selectField(temperature)
-        & !stk::mesh::selectUnion(boundaryParts);
+        & stk::mesh::selectField(temperature);
 
       const stk::mesh::BucketVector& checkBuckets =
         bulk.get_buckets(stk::topology::NODE_RANK,
@@ -236,8 +241,8 @@ main(int argc, char** argv)
       
       if (myRank == 0) {
         std::cout << std::setprecision(12)
-                  << "\nGradTempSCS unit test (missing boundary)\n"
-                  << "------------------------------------------\n"
+                  << "\nGradTempSCS unit test\n"
+                  << "-----------------------\n"
                   << "Absolute error:  " << g_error << "\n"
                   << "Tolerance:       " << tolerance << "\n"
                   << "Result:          "

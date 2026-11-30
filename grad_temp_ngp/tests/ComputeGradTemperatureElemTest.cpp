@@ -1,5 +1,5 @@
 #include "ComputeNodalVolumeElemAlg.h"
-#include "ComputeNodalGradTemperatureElemAlg.h"
+#include "ComputeNodalGradScalarScvElemAlg.h"
 
 #include <Kokkos_Core.hpp>
 
@@ -160,7 +160,7 @@ main(int argc, char** argv)
       dnvElemAlgorithm.execute();
 
       // Construct the nodal-gradient algorithm.
-      ComputeNodalGradTemperatureElemAlg gradElemAlgorithm(
+      ComputeNodalGradScalarScvElemAlg gradElemAlgorithm(
         bulk,
         &tet4Part,
         *coordinates,

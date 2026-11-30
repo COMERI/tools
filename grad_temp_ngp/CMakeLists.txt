@@ -124,7 +124,7 @@ add_test(
 # nodal SCV gradTemp
 add_cvfem_unit_test(cvfem_grad_temperature_unit_test
     tests/ComputeGradTemperatureElemTest.cpp
-    src/ComputeNodalGradTemperatureElemAlg.cpp
+    src/ComputeNodalGradScalarScvElemAlg.cpp
     src/ComputeNodalVolumeElemAlg.cpp
 )
 
@@ -136,7 +136,8 @@ add_test(
 # nodal SCS gradTemp
 add_cvfem_unit_test(cvfem_grad_temperature_scs_unit_test
     tests/ComputeGradTemperatureScsElemTest.cpp
-    src/ComputeNodalGradTemperatureScsElemAlg.cpp
+    src/ComputeNodalGradScalarScsElemAlg.cpp
+    src/ComputeNodalGradScalarScsBoundaryAlg.cpp
     src/ComputeNodalVolumeElemAlg.cpp
 )
 

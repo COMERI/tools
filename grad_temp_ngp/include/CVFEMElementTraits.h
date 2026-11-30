@@ -6,5 +6,6 @@
 #include "GeometryFunctions.h"
 #include "Tet4SCSElement.h"
 #include "Tet4SCVElement.h"
+#include "Tri3SCSElement.h"
 
 #endif

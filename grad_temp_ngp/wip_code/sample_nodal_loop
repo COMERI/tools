@@ -71,3 +71,21 @@ ComputeNodalGradTemperatureElemAlg::execute()
   
   // Computed field current in device memory; synchronize to host only for I/O.
 }
+
+ // TBD: For now, remove boundary nodes until boundary contribution is complete
+      stk::mesh::PartVector boundaryParts;
+      for (const std::string& name : {"surface_1", "surface_2", "surface_3", "surface_4", "surface_5", "surface_6"}) {
+        stk::mesh::Part* p = metaData.get_part(name);
+        if (p != nullptr)
+          boundaryParts.push_back(p);
+      }
+
+      stk::mesh::Selector checkSelector =
+        metaData.locally_owned_part()
+        & stk::mesh::selectField(temperature)
+        & !stk::mesh::selectUnion(boundaryParts);
+
+      const stk::mesh::BucketVector& checkBuckets =
+        bulk.get_buckets(stk::topology::NODE_RANK,
+                         checkSelector);
+
