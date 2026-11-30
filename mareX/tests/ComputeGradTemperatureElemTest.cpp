@@ -70,7 +70,7 @@ main(int argc, char** argv)
       result = 1;
     }
     else {
-
+ 
       // Declare the nodal dual-volume field; place it on the mesh
       stk::mesh::Field<double>& dualNodalVolume =
         metaData.declare_field<double>(
@@ -109,16 +109,15 @@ main(int argc, char** argv)
       
       // extract nDim
       const unsigned nDim = metaData.spatial_dimension();
-      
-      // extract fields
-      auto& ngpCoordinates =
-        stk::mesh::get_updated_ngp_field<double>(*coordinates);
-      
-      auto& ngpTemperature =
-        stk::mesh::get_updated_ngp_field<double>(temperature);
 
-      // Synchronize mesh coordinates to the execution space.
-      ngpCoordinates.sync_to_device();
+      // extract fields
+      auto coordinatesData =
+        coordinates->data<stk::mesh::ReadOnly,
+                          stk::ngp::DeviceSpace>();
+
+      auto temperatureData =
+        temperature.data<stk::mesh::OverwriteAll,
+                         stk::ngp::DeviceSpace>();
  
       // Define the linear temperature field:
       //   T(x,y,z) = T0 + ax*x + ay*y + az*z
@@ -140,15 +139,15 @@ main(int argc, char** argv)
                                      nodeSelector,
                                      KOKKOS_LAMBDA(const stk::mesh::FastMeshIndex& node)
       {
-        auto xyz = ngpCoordinates(node);
-        auto temp = ngpTemperature(node);
+        auto coords = coordinatesData.entity_values(node);
+        auto temp = temperatureData.entity_values(node);
         
         double sum = T0;
         for (unsigned int dim = 0; dim < nDim; ++dim) {
-          sum += ax[dim] * xyz[dim];
+          sum += ax[dim] * coords(stk::mesh::ComponentIdx(dim));
         }
         
-        temp[0] = sum;
+        temp(0_comp) = sum;
       });
       
       // Select Tet4 elements.

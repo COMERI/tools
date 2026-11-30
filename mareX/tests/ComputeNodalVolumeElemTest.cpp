@@ -70,6 +70,9 @@ main(int argc, char** argv)
     }
     else {
 
+      // Synchronize mesh coordinates to the execution space.
+      coordinates->sync_to_device();
+ 
       // Declare the nodal dual-volume field.
       stk::mesh::Field<double>& dualNodalVolume =
         metaData.declare_field<double>(
@@ -104,6 +107,13 @@ main(int argc, char** argv)
 
       // Synchronize before host-side inspection.
       dualNodalVolume.sync_to_host();
+
+      //=============================================
+      // Check the result using a traditional host-side
+      // bucket iteration. Why? It is a simple diagnostic
+      // operation and does not benefit materially from
+      // device-side execution.
+      //=============================================
 
       // Sum the dual nodal volumes on the host.
       double spdTotalVolume = 0.0;

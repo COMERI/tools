@@ -85,7 +85,7 @@ main(int argc, char** argv)
         result = 1;
       }
       else {
-
+ 
         // Declare the nodal temperature field.
         stk::mesh::Field<double>& temperature =
           metaData.declare_field<double>(
@@ -101,7 +101,7 @@ main(int argc, char** argv)
             stk::topology::NODE_RANK,
             "scv_grad_temperature");
 
-        // and put it on the mesh
+        // ... and put it on the mesh
         stk::mesh::put_field_on_entire_mesh(
           gradTemperature,
           metaData.spatial_dimension());
@@ -112,7 +112,7 @@ main(int argc, char** argv)
             stk::topology::NODE_RANK,
             "scs_grad_temperature");
 
-        // and put it on the mesh
+        // ... and put it on the mesh
         stk::mesh::put_field_on_entire_mesh(
           gradTemperatureScs,
           metaData.spatial_dimension());
@@ -138,15 +138,14 @@ main(int argc, char** argv)
         const unsigned nDim = metaData.spatial_dimension();
         
         // extract fields
-        auto& ngpCoordinates =
-          stk::mesh::get_updated_ngp_field<double>(*coordinates);
-        
-        auto& ngpTemperature =
-          stk::mesh::get_updated_ngp_field<double>(temperature);
+        auto coordinatesData =
+          coordinates->data<stk::mesh::ReadOnly,
+                            stk::ngp::DeviceSpace>();
 
-        // Synchronize mesh coordinates to the execution space.
-        ngpCoordinates.sync_to_device();
- 
+        auto temperatureData =
+          temperature.data<stk::mesh::OverwriteAll,
+                           stk::ngp::DeviceSpace>();
+
         // Define the linear temperature field:
         //   T(x,y,z) = T0 + ax*x + ay*y + az*z
         //
@@ -167,19 +166,16 @@ main(int argc, char** argv)
                                        nodeSelector,
                                        KOKKOS_LAMBDA(const stk::mesh::FastMeshIndex& node)
         {
-          auto xyz = ngpCoordinates(node);
-          auto temp = ngpTemperature(node);
+          auto coords = coordinatesData.entity_values(node);
+          auto temp = temperatureData.entity_values(node);
           
           double sum = T0;
           for (unsigned int dim = 0; dim < nDim; ++dim) {
-            sum += ax[dim] * xyz[dim];
+            sum += ax[dim] * coords(stk::mesh::ComponentIdx(dim));
           }
           
-          temp[0] = sum;
+          temp(0_comp) = sum;
         });
-
-        // Mark device-side temperature updates for subsequent synchronization.
-        ngpTemperature.modify_on_device();
 
         //==============================================================
         // Two types of Algorithm: Interior and boundary (wall)
@@ -299,7 +295,7 @@ main(int argc, char** argv)
         // device-side execution.
         //=============================================
                
-        double maxError = 0.0;
+        double maxError[2] ={};
         unsigned long numNodes = 0;
         
         stk::mesh::Selector checkSelector =
@@ -313,6 +309,10 @@ main(int argc, char** argv)
         auto gradTemperatureData =
           gradTemperature.data<stk::mesh::ReadOnly,
                                stk::ngp::HostSpace>();
+
+        auto gradTemperatureScsData =
+          gradTemperatureScs.data<stk::mesh::ReadOnly,
+                                  stk::ngp::HostSpace>();
         
         for (stk::mesh::Bucket* bucket : checkBuckets) {
           
@@ -320,25 +320,29 @@ main(int argc, char** argv)
             
             stk::mesh::Entity node = (*bucket)[i];
 
-            auto grad = gradTemperatureData.entity_values(node);
+            auto gradSCV = gradTemperatureData.entity_values(node);
+            auto gradSCS = gradTemperatureScsData.entity_values(node);
             
-            double error = 0.0;
+            double error[2] ={};
             for (unsigned int dim = 0; dim < nDim; ++dim) {
-              error = std::max(error,
-                               std::abs(grad(stk::mesh::ComponentIdx(dim)) - ax[dim]));
+              error[0] = std::max(error[0],
+                                  std::abs(gradSCV(stk::mesh::ComponentIdx(dim)) - ax[dim]));
+              error[1] = std::max(error[1],
+                                  std::abs(gradSCS(stk::mesh::ComponentIdx(dim)) - ax[dim]));
             }
             
-            maxError = std::max(maxError, error);
+            maxError[0] = std::max(maxError[0], error[0]);
+            maxError[1] = std::max(maxError[1], error[1]);
             ++numNodes;
           }
         }
         
         // Reduce the error across MPI ranks.
-        double globalMaxError = 0.0;
+        double globalMaxError[2] = {};
 	stk::all_reduce_max(comm,
-			    &maxError,
-			    &globalMaxError,
-			    1);
+			    &maxError[0],
+			    &globalMaxError[0],
+			    2);
 	
 	unsigned long globalNumNodes = 0;
 	stk::all_reduce_sum(comm,
@@ -351,8 +355,8 @@ main(int argc, char** argv)
 	  
 	  std::cout
 	    << "\n"
-	    << "CVFEM nodal temperature-gradient test\n"
-	    << "--------------------------------------\n"
+	    << "CVFEM nodal temperature-gradient SCV/SCS test\n"
+	    << "---------------------------------------------\n"
 	    << "Temperature:\n"
 	    << "  T = "
 	    << T0
@@ -375,8 +379,10 @@ main(int argc, char** argv)
 	  
 	  std::cout
 	    << std::setprecision(12)
-	    << "Maximum error: "
-	    << globalMaxError
+	    << "Maximum error SCV/SCS: "
+	    << globalMaxError[0]
+            << "/"
+            << globalMaxError[1]
 	    << "\n\n";
 	  
 	  std::cout
