@@ -43,20 +43,30 @@ main(int argc, char** argv)
       stk::parallel_machine_rank(comm);
 
     // Mesh filename.
-    if (argc != 2) {
+    if (argc != 3) {
 
       if (myRank == 0) {
         std::cerr
           << "Usage: " << argv[0]
-          << " mesh.exo\n";
+          << " mesh.exo"
+          << " scvInt:true/false" << std::endl;
       }
 
       result = 1;
     }
     else {
 
+      // extract parameters
       const std::string meshFile = argv[1];
-
+      
+      // gradT_scv is either Int dT/dxj dV (true) or Int dT/dxj / Int dV (false)
+      if ( std::string(argv[2]) != "true" && std::string(argv[2]) != "false" ) {
+        if (myRank == 0) {
+          std::cerr << "Usage is mesh (myMesh.exo) and true/false (for SCV gradT Integration)" << std::endl;
+        }
+      }
+      const bool computeScvVolumeIntegral = (std::string(argv[2]) == "true");
+      
       // Create the STK mesh.
       stk::io::StkMeshIoBroker io(comm);
 
@@ -127,6 +137,17 @@ main(int argc, char** argv)
         stk::mesh::put_field_on_entire_mesh(
           dualNodalVolume);
         
+        // Declare the nodal fake unity field (manages gradT_scv volume integration).
+        const double unity = 1.0;
+        stk::mesh::Field<double>& unityField =
+          metaData.declare_field<double>(
+            stk::topology::NODE_RANK,
+            "unity_field");
+
+        // ... and put it on the mesh (no interface for initialValue and put_field_on_entire_mesh)
+        stk::mesh::put_field_on_mesh(
+          unityField, metaData.universal_part(), &unity);
+        
         // Populate the mesh.
         io.populate_bulk_data();
 	stk::mesh::BulkData& bulk = io.bulk_data();
@@ -178,6 +199,13 @@ main(int argc, char** argv)
         });
 
         //==============================================================
+        // sync_to_device? coordinates and temperature are handled via
+        // myField->data<>. unityField, not yet managed on device...
+        //==============================================================
+
+        unityField.sync_to_device();
+        
+        //==============================================================
         // Two types of Algorithm: Interior and boundary (wall)
         //==============================================================
         
@@ -203,7 +231,7 @@ main(int argc, char** argv)
 
         dnvDriver.execute();
 
-        // Calculate the nodal gradient (SCV).
+        // Calculate the nodal gradient (SCV). We can also integrate this over the volume
         mare::ComputeNodalGradScalarDriver gradDriver(
           bulk,
           gradTemperature);
@@ -212,7 +240,7 @@ main(int argc, char** argv)
           intAlgType,
           interiorPart,
           *coordinates,
-          dualNodalVolume,
+          computeScvVolumeIntegral ? unityField : dualNodalVolume,
           temperature,
           gradTemperature);
 
@@ -251,6 +279,7 @@ main(int argc, char** argv)
         //=============================================
         // Sync all modified fields to prepare for output
         //=============================================
+
         temperature.sync_to_host();
         dualNodalVolume.sync_to_host();
         gradTemperature.sync_to_host();
@@ -267,6 +296,9 @@ main(int argc, char** argv)
 	// Output fields.
 	io.add_field(outputFileIndex,
                      dualNodalVolume);
+
+        io.add_field(outputFileIndex,
+                     unityField);
 
         io.add_field(outputFileIndex,
                      temperature);
@@ -294,7 +326,7 @@ main(int argc, char** argv)
         // operation and does not benefit materially from
         // device-side execution.
         //=============================================
-               
+        
         double maxError[2] ={};
         unsigned long numNodes = 0;
         
@@ -310,6 +342,15 @@ main(int argc, char** argv)
           gradTemperature.data<stk::mesh::ReadOnly,
                                stk::ngp::HostSpace>();
 
+        // deal with possible volume scaling
+        auto dualNodalVolumeData =
+          dualNodalVolume.data<stk::mesh::ReadOnly,
+                               stk::ngp::HostSpace>();
+
+        auto unityFieldData =
+          unityField.data<stk::mesh::ReadOnly,
+                          stk::ngp::HostSpace>();
+
         auto gradTemperatureScsData =
           gradTemperatureScs.data<stk::mesh::ReadOnly,
                                   stk::ngp::HostSpace>();
@@ -322,11 +363,17 @@ main(int argc, char** argv)
 
             auto gradSCV = gradTemperatureData.entity_values(node);
             auto gradSCS = gradTemperatureScsData.entity_values(node);
+
+            // deal with possible scaling.
+            auto dnvScaling = computeScvVolumeIntegral
+              ? dualNodalVolumeData.entity_values(node)
+              : unityFieldData.entity_values(node);
+            const double dnvScale = dnvScaling(0_comp);
             
             double error[2] ={};
             for (unsigned int dim = 0; dim < nDim; ++dim) {
               error[0] = std::max(error[0],
-                                  std::abs(gradSCV(stk::mesh::ComponentIdx(dim)) - ax[dim]));
+                                  std::abs(gradSCV(stk::mesh::ComponentIdx(dim)) - ax[dim]*dnvScale));
               error[1] = std::max(error[1],
                                   std::abs(gradSCS(stk::mesh::ComponentIdx(dim)) - ax[dim]));
             }
