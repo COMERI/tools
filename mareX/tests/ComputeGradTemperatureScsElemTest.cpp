@@ -15,6 +15,8 @@
 
 #include <stk_io/StkMeshIoBroker.hpp>
 
+#include <Ioss_Property.h>
+
 #include <stk_mesh/base/BulkData.hpp>
 #include <stk_mesh/base/Field.hpp>
 #include <stk_mesh/base/MetaData.hpp>
@@ -56,6 +58,9 @@ main(int argc, char** argv)
     const mare::AlgorithmType bcAlgType = mare::WALL;
 
     stk::io::StkMeshIoBroker io(comm);
+
+    // Decompose the serial mesh when run on more than one rank.
+    io.property_add(Ioss::Property("DECOMPOSITION_METHOD", "RCB"));
 
     io.add_mesh_database(
       meshFile,
