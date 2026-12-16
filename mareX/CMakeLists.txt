@@ -172,3 +172,12 @@ add_test(
     NAME cvfem_heat_conduction_solve
     COMMAND cvfem_heat_conduction_solve_unit_test
 )
+
+# The same test on two ranks.
+add_test(
+    NAME cvfem_heat_conduction_solve_np2
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+            $<TARGET_FILE:cvfem_heat_conduction_solve_unit_test>
+)
+
+set_tests_properties(cvfem_heat_conduction_solve_np2 PROPERTIES PROCESSORS 2)
