@@ -1,9 +1,16 @@
-#include "ComputeNodalGradScalarScvElemAlg.h"
-#include "ComputeNodalGradScalarScsElemAlg.h"
-#include "ComputeNodalGradScalarScsBoundaryAlg.h"
-#include "ComputeNodalVolumeElemAlg.h"
-#include "ComputeNodalVolumeDriver.h"
-#include "ComputeNodalGradScalarDriver.h"
+/*------------------------------------------------------------------------*/
+/*  Copyright 2026 COMERI.                                                */
+/*  This software is released under the license detailed                  */
+/*  in the file, LICENSE, which is located in the top-level MareX         */
+/*  directory structure                                                   */
+/*------------------------------------------------------------------------*/
+
+#include "gradient/ComputeNodalGradScalarScvElemAlg.h"
+#include "gradient/ComputeNodalGradScalarScsElemAlg.h"
+#include "gradient/ComputeNodalGradScalarScsBoundaryAlg.h"
+#include "gradient/ComputeNodalVolumeScvElemAlg.h"
+#include "gradient/ComputeNodalVolumeDriver.h"
+#include "gradient/ComputeNodalGradScalarDriver.h"
 
 #include <Kokkos_Core.hpp>
 
@@ -223,7 +230,7 @@ main(int argc, char** argv)
           bulk,
           dualNodalVolume);
 
-        dnvDriver.add_algorithm<mare::ComputeNodalVolumeElemAlg>(
+        dnvDriver.add_algorithm<mare::ComputeNodalVolumeScvElemAlg>(
           intAlgType,
           interiorPart,
           *coordinates,

@@ -1,8 +1,15 @@
-#ifndef COMPUTE_NODAL_VOLUME_ELEM_ALG_H
-#define COMPUTE_NODAL_VOLUME_ELEM_ALG_H
+/*------------------------------------------------------------------------*/
+/*  Copyright 2026 COMERI.                                                */
+/*  This software is released under the license detailed                  */
+/*  in the file, LICENSE, which is located in the top-level MareX         */
+/*  directory structure                                                   */
+/*------------------------------------------------------------------------*/
 
-#include "Algorithm.h"
-#include "CVFEMElementTraits.h"
+#ifndef COMPUTE_NODAL_GRAD_SCALAR_SCV_ELEM_ALG_H
+#define COMPUTE_NODAL_GRAD_SCALAR_SCV_ELEM_ALG_H
+
+#include "algorithm/Algorithm.h"
+#include "element/CVFEMElementTraits.h"
 
 #include <stk_mesh/base/BulkData.hpp>
 #include <stk_mesh/base/Field.hpp>
@@ -13,27 +20,28 @@
 
 namespace mare{
 
-class ComputeNodalVolumeElemAlg : public Algorithm
+class ComputeNodalGradScalarScvElemAlg : public Algorithm
 {
 public:
 
-  ComputeNodalVolumeElemAlg(
+  ComputeNodalGradScalarScvElemAlg(
     stk::mesh::BulkData& bulk,
     stk::mesh::Part* part,
     stk::mesh::Field<double>& coordinates,
-    stk::mesh::Field<double>& dualNodalVolume);
+    stk::mesh::Field<double>& dualNodalVolume,
+    stk::mesh::Field<double>& scalarQ,
+    stk::mesh::Field<double>& gradScalarQ);
 
-  ~ComputeNodalVolumeElemAlg() = default;
+  ~ComputeNodalGradScalarScvElemAlg() = default;
 
   void execute() override;
-
-  //std::vector<stk::mesh::Part*> partVec_;
-
-private:
-
+  
+  // Public because it launches a device lambda (nvcc requirement).
   template <typename Element>
   void execute_element(
     const stk::mesh::Selector& selector);
+
+private:
 
   stk::mesh::BulkData& bulk_;
 
@@ -47,8 +55,10 @@ private:
 
   stk::mesh::Field<double>& coordinates_;
   stk::mesh::Field<double>& dualNodalVolume_;
+  stk::mesh::Field<double>& scalarQ_;
+  stk::mesh::Field<double>& gradScalarQ_;
 };
-  
+
 } // namespace mare
 
 #endif

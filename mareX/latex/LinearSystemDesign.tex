@@ -1,0 +1,493 @@
+\documentclass[11pt]{article}
+
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{geometry}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{microtype}
+
+\geometry{margin=1in}
+
+\setlength{\emergencystretch}{3em}
+
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,breaklines=true}
+
+\title{mareX Design Note:\\ Linear System, with Steady Heat Conduction}
+\author{}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\section{Purpose and Premise}
+
+This document fixes the design of the linear-system layer in mareX before
+more complex physics is added.  mareX is a device-resident (Kokkos/NGP)
+CVFEM prototype on the Sierra Toolkit (STK) and Trilinos/Tpetra; it is the
+place where the GPU design for Mare-Nalu is worked out, so names and
+structure follow Mare-Nalu wherever possible.
+
+The premise is \emph{device residency}.  Data reaches the device once,
+through STK's \texttt{data<Tag, Space>()} accessors (which sync
+automatically) and explicit syncs at setup.  Assembly, the solve, the copy
+of the solution back to the mesh and the field update then all run on the
+device.  Only output returns to the host.  The host does only the
+set-up work that happens once: choosing rows, collecting the matrix graph
+and building the Tpetra objects.
+
+The layer has four parts:
+\begin{enumerate}
+\item \texttt{LinearSystem}: rows, maps, Tpetra storage, device assembly,
+solve and copy-back;
+\item \texttt{SolverAlgorithm}: the interface of an algorithm that
+assembles into a \texttt{LinearSystem};
+\item \texttt{SolverAlgDriver} and \texttt{AlgorithmKey}: ownership and
+execution of the algorithms, one per (type, face topology, element
+topology);
+\item the residual form used by every algorithm.
+\end{enumerate}
+
+\section{LinearSystem}
+
+\subsection{Rows}
+
+One row per mesh node (one degree of freedom per node at present).
+\texttt{register\_nodes(rowSelector)} chooses the nodes that get rows:
+\begin{itemize}
+\item locally owned nodes (\texttt{locally\_owned\_part()}), sorted by
+global id, first;
+\item then shared nodes owned by another rank, sorted by global id:
+\texttt{globally\_shared\_part()} \texttt{\& !locally\_owned\_part()}.
+\end{itemize}
+Ghosted (aura) nodes get no rows.  The row status of a node follows from
+these two selectors alone; Mare-Nalu's \texttt{getDofStatus} is
+deliberately not ported.  Periodic and non-conformal interfaces will be
+added later by widening the selectors.  The global id of a row is the STK
+node id.
+
+\subsection{Tpetra objects}
+
+Tpetra's finite-element classes are used in owned+shared mode:
+\begin{itemize}
+\item an owned map, and an owned+shared map whose first entries are the
+owned map (the shared rows follow), with an importer between them;
+\item \texttt{FECrsGraph}, filled once from the declared connections;
+\item \texttt{FECrsMatrix} on that graph;
+\item \texttt{FEMultiVector} (one column) for the right-hand side.
+\end{itemize}
+Consider a node $n$ owned by rank 0 and shared with rank 1.
+\begin{enumerate}
+\item \emph{Assembly (owned+shared state).}  Both ranks hold a row for
+$n$.  Rank 0 adds the contributions of its elements to its row $n$;
+rank 1 adds those of its elements to its own copy of row $n$.  Kernels
+write only local memory; there is no communication.
+\item \emph{\texttt{endAssembly} (in \texttt{load\_complete()}).}  Tpetra
+performs a \texttt{doExport} with \texttt{CombineMode ADD}: rank 1 sends
+its partial row $n$ (matrix entries and right-hand side) to rank 0, which
+adds it to its own.  Rank 0's row $n$ now holds the complete equation for
+$n$.
+\item \emph{Solve (owned state).}  The matrix and right-hand side switch
+to the owned map, so each rank holds only the rows it owns; rank 1's copy
+of row $n$ no longer takes part.  Belos and Ifpack2 see a distributed
+matrix in which every equation is stored once, on its owner.
+\end{enumerate}
+The owned state is not a separate copy: the owned map is the leading part
+of the owned+shared map, so the owned objects are the first rows of the
+same storage.  This is why \texttt{finalize()} orders owned rows first.
+The reverse path, from the owned solution back to shared nodes, is
+\texttt{copy\_tpetra\_to\_stk} (Section~\ref{sec:copyback}).
+
+\subsection{Node-to-row map on the device}
+
+A two-component integer nodal field (\texttt{linear\_system\_local\_ids})
+holds, for every row node, its row local id and its column local id on
+this rank.  It is filled on the host in \texttt{finalize()} and synced to
+the device.  A device kernel therefore turns element nodes into matrix
+indices by reading a field; no hash table or host lookup is involved.
+
+\subsection{Connectivity}
+
+Before \texttt{finalize()}, each algorithm's
+\texttt{initialize\_connectivity()} declares the entries it will write, one
+\texttt{add\_connection(rowNode, columnNode)} call per entry.  The \texttt{LinearSystem} keeps a
+set of column global ids per row, so repeated declarations are removed.
+\texttt{finalize()} builds the maps, sizes the graph by the largest row,
+inserts the global indices and fills the graph, then builds the matrix,
+right-hand side and the local-id field.  No connection can be added
+afterwards.
+
+\subsection{Life cycle}
+
+\begin{lstlisting}
+register_nodes(rowSelector);       // host, once
+add_connection(a, b) ...           // host, once (initialize_connectivity)
+finalize();                        // host, once
+// each assembly
+zero();                            // beginAssembly; set matrix and rhs to 0
+device_handle().sum_into(...)      // device kernels
+load_complete();                   // endAssembly: shared rows -> owners
+solve(x, "GMRES", "Jacobi", tol, maxIt, its);
+copy_tpetra_to_stk(x, field);      // device
+\end{lstlisting}
+
+\subsection{Where it runs}
+
+The host does the one-time set-up: \texttt{register\_nodes},
+\texttt{add\_connection} and \texttt{finalize} (rows, graph, Tpetra
+objects), and the local-id field is filled there once and synced to the
+device.  Every assembly and solve then runs on the device:
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Step & Execution \\
+\midrule
+\texttt{zero()}: \texttt{beginAssembly}, \texttt{setAllToScalar},
+\texttt{putScalar} & device values \\
+kernels: \texttt{device\_handle()}, \texttt{sum\_into} & device, atomic \\
+\texttt{load\_complete()}: \texttt{endAssembly} (ADD export) & device pack/unpack \\
+\texttt{solve()}: GMRES, Jacobi & device kernels \\
+\texttt{copy\_tpetra\_to\_stk}, \texttt{parallel\_sum} & device \\
+$T \mathrel{+}= \delta T$: \texttt{field\_axpy<DeviceSpace>} & device \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The matrix and vectors are never copied between host and device.  Two
+things reach the host, and both are inherent:
+\begin{itemize}
+\item \emph{MPI buffers.}  The Tpetra export and STK's
+\texttt{parallel\_sum} pack on the device; without GPU-aware MPI the
+packed boundary data is staged through host memory for the send and
+receive.
+\item \emph{Scalars.}  GMRES dot products and norms return to the host,
+where the small Hessenberg least-squares problem is solved.
+\end{itemize}
+That \texttt{setAllToScalar}, \texttt{putScalar} and the
+\texttt{fillComplete} inside \texttt{endAssembly} stay on the device is
+Tpetra's design but has not been observed: the Serial build cannot show
+a hidden host copy.  A CUDA/HIP build with Tpetra debug checks or a
+profiler is needed to confirm it.
+
+\subsection{Device assembly}
+
+\texttt{device\_handle()} returns a small struct, copied into the kernel,
+holding the device local matrix, the device right-hand-side view and the
+device local-id data.  Its one operation,
+\begin{lstlisting}
+sum_into(nodes, lhs, rhs)          // lhs row-major, nodes.size() squared
+\end{lstlisting}
+reads the row and column local ids of the nodes, adds each row of
+\texttt{lhs} with
+\begin{lstlisting}
+sumIntoValues(row, cols, n, vals, isSorted=false, atomic=true)
+\end{lstlisting}
+and adds \texttt{rhs} with \texttt{Kokkos::atomic\_add}.  Many threads
+may write the same row at once, so both are atomic.  In debug builds the
+kernel aborts if a column is not in the row's graph, which catches a
+missing \texttt{add\_connection}.  The handle is valid between
+\texttt{zero()} and \texttt{load\_complete()}.
+
+\subsection{Solve}
+
+\texttt{solve(x, solverType, preconditionerType, tol, maxIt, its)} builds a
+Belos solver by name (e.g.\ \texttt{"GMRES"}) with an Ifpack2
+\texttt{RELAXATION} preconditioner of the given relaxation type (e.g.\
+\texttt{"Jacobi"}), applied on the right, and returns whether it
+converged.  \texttt{x} lives on the owned map.  The solver options are
+chosen by the caller (the test hard-codes them); a parameter-list input
+is future work.
+
+\subsection{Copy back to STK}\label{sec:copyback}
+
+\texttt{copy\_tpetra\_to\_stk(x, field)} is a device kernel over the row
+nodes: an owned node receives \texttt{x(row)}, a shared node receives
+zero, and \texttt{parallel\_sum<DeviceSpace>} then gives every shared node
+its owner's value.  STK's NGP \texttt{copy\_owned\_to\_shared} is not used
+because it routes the data through the host.
+
+\section{SolverAlgorithm}
+
+\begin{lstlisting}
+class SolverAlgorithm : public Algorithm {
+  SolverAlgorithm(bulk, part, linsys);
+  virtual void initialize_connectivity() = 0;   // declare entries
+  // execute() from Algorithm: assemble into linsys_
+};
+\end{lstlisting}
+
+A solver algorithm declares its connections and assembles.  Algorithms
+accumulate only: they never zero or complete the linear system, so their
+order does not matter.  Per-part data (for example a wall temperature) is
+carried in fields, preferably on the face rank, as in Mare-Nalu, so one
+algorithm with a union of parts serves every part of its kind.  Kernel
+launchers (\texttt{execute\_element}, \texttt{execute\_face}) are public
+members because nvcc does not allow extended lambdas in private or
+protected member functions.
+
+\section{SolverAlgDriver and AlgorithmKey}
+
+\subsection{Keying}
+
+\begin{lstlisting}
+struct AlgorithmKey { AlgorithmType type; stk::topology faceTopo, elemTopo; };
+\end{lstlisting}
+
+\texttt{make\_algorithm\_key(meta, type, part)} forms the key from the
+part being registered:
+\begin{itemize}
+\item element block: $\{\text{type}, \text{none}, \text{block topology}\}$;
+\item sideblock: $\{\text{type}, \text{face topology}, \text{element
+topology}\}$, the element topology coming from \texttt{get\_elem\_topo}
+(a port of Mare-Nalu's), which requires every block touching the surface
+to share one topology;
+\item a surface superset with no single face topology throws: its
+sideblocks must be registered instead.
+\end{itemize}
+One algorithm exists per key.  An algorithm therefore always sees one
+face:element pair (Tri3:Tet4 today; Tri3:Wedge6 and Quad4:Wedge6 when
+wedges arrive), which is what Mare-Nalu achieves by naming its face:element
+algorithms \texttt{\ldots\_<faceTopo>\_<elemTopo>}.
+
+\subsection{Registration and execution}
+
+\begin{lstlisting}
+template <typename Alg, typename... Args>
+void add_algorithm(AlgorithmType type, Part* part, Args&&... args);
+\end{lstlisting}
+The first call for a key constructs \texttt{Alg(bulk, part, linsys,
+args...)}; later calls for that key only add the part.
+
+\begin{lstlisting}
+initialize_connectivity():  every algorithm's connections; linsys.finalize()
+execute():                  linsys.zero(); every algorithm; linsys.load_complete()
+\end{lstlisting}
+
+\subsection{Face:element algorithms}
+
+A face:element algorithm is templated on
+\texttt{<FaceElement, Element>}.  Its constructor records the pair from
+the key and throws if the pair is not supported; \texttt{execute()}
+dispatches on the pair.  The element class supplies the face operations,
+all evaluated through the isoparametric map so that Hex8 and Wedge6 can
+follow (no shortcut relies on the constant Tet4 gradient):
+\begin{itemize}
+\item \texttt{side\_node\_ordinal(face, faceNode)} (the STK side table);
+\item \texttt{face\_ip\_node<F>(face, ip)}: the element node nearest a
+face integration point;
+\item \texttt{face\_ip\_locations<F>(face, loc)}: the face integration
+points mapped into the element's reference coordinates;
+\item \texttt{shape\_fcn\_derivatives}, \texttt{grad\_op\_at}: the
+Jacobian and its inverse at an arbitrary point;
+\item \texttt{face\_grad\_op<F>(face, coords, dndx)}: element shape
+function gradients at every face integration point;
+\item \texttt{face\_dndx\_scratch\_size<F>()}, \texttt{node\_location}.
+\end{itemize}
+Face nodes are assumed to be in element side order (permutation 0), as
+Mare-Nalu assumes; this was verified on the test mesh.
+
+\section{Residual Form}
+
+Every algorithm assembles, for its contribution to the flux balance,
+\[
+\text{lhs} = \frac{\partial\,\text{flux}}{\partial T},
+\qquad
+\text{rhs} = -\,\text{flux}(T^{\ast}),
+\]
+where $T^{\ast}$ is the current temperature.  The right-hand side is
+computed from the actual fluxes, not as $b - \text{lhs}\,T^{\ast}$, so
+that an approximate Jacobian (lagged properties, upwinding, a
+simplified penalty) still yields the true residual.  The system
+\[
+\text{lhs}\;\delta T = \text{rhs}
+\]
+is solved for the increment with $\delta T = 0$ as the initial guess, and
+\begin{lstlisting}
+linsys.copy_tpetra_to_stk(x, tTmp);
+field_axpy<DeviceSpace>(1.0, tTmp, temperature, selectField(temperature));
+\end{lstlisting}
+updates $T \leftarrow T^{\ast} + \delta T$ on the device.  For a linear
+problem one such step converges; a nonlinear problem repeats it
+(Picard or Newton) without any change to the algorithms.
+
+\section{Example: Steady Heat Conduction}
+
+\subsection{Problem}
+
+\[
+-\nabla\cdot(k\nabla T) = 0 \ \text{in } \Omega,
+\qquad T = T_w \ \text{on walls},
+\qquad -k\nabla T\cdot\mathbf{n} = 0 \ \text{elsewhere}.
+\]
+Integrating over the control volume of node $i$ gives the CVFEM balance
+of outward fluxes
+$\sum_{\mathrm{scs}} -k\nabla T\cdot\mathbf{A} + \sum_{\mathrm{bip}}
+q_w = 0$.  Adiabatic boundaries contribute nothing and need no algorithm.
+
+\subsection{Interior diffusion: \texttt{AssembleDiffusionScsElemAlg}}
+
+Registered as \texttt{INTERIOR} on the element block; key
+$\{\texttt{INTERIOR}, \text{none}, \text{Tet4}\}$.  Per element: gather
+coordinates, $T$ and $k$; call \texttt{determinant} (area vectors) and
+\texttt{grad\_op} ($\partial N/\partial x$ at the SCS points); then, with
+\texttt{lhs} and \texttt{rhs} zeroed, one loop over the SCS integration
+points, as in Mare-Nalu's \texttt{ScalarDiffElemKernel}:
+\begin{lstlisting}
+il, ir = lrscv(ip);  kIp = sum_ic N(ip,ic) k_ic
+qDiff = 0
+for ic: lhsfacDiff = -kIp * dndx(ip,ic,j) A(ip,j)
+        qDiff     += lhsfacDiff * T_ic
+        lhs(il,ic) += lhsfacDiff;  lhs(ir,ic) -= lhsfacDiff
+rhs[il] -= qDiff;  rhs[ir] += qDiff
+\end{lstlisting}
+$\text{qDiff} = -k\nabla T\cdot\mathbf{A}$ is the flux leaving $L$ and
+entering $R$.  The element block is \texttt{sum\_into} the system.  The
+conductivity is a nodal field interpolated to each integration point.
+
+\subsection{Wall temperature: \texttt{AssembleDiffusionScsPenaltyWallAlg}}
+
+Registered as \texttt{WALL} on each sideblock of the wall surfaces; key
+$\{\texttt{WALL}, \text{Tri3}, \text{Tet4}\}$, so both walls share one
+algorithm.  The specified temperature is a face-rank field
+(\texttt{wall\_temperature}, one value per face integration point), set
+per part after the mesh is read, so one algorithm serves walls at
+different temperatures.
+
+Per face: find the element and the face ordinal from the face-element
+connectivity; gather the element's coordinates and $T$; form the face
+area vectors (\texttt{Tri3SCSElement::determinant}) and the element
+gradients at the face integration points
+(\texttt{face\_grad\_op<Tri3SCSElement>}).  At each face integration
+point with nearest element node $n$:
+\[
+q_w = -k\,\frac{\partial T}{\partial x_j}A_j
+      + \lambda\,(T_{\mathrm{bip}} - T_{w,\mathrm{bip}})\,|\mathbf{A}|,
+\qquad
+\lambda = \sigma\,\frac{k}{L},
+\qquad
+\frac{1}{L} = \sum_{\text{face nodes } c}
+\frac{\partial N_c}{\partial x_j}\frac{A_j}{|\mathbf{A}|},
+\]
+with $\sigma = 2$ (Mare-Nalu's penalty factor), $k$ and $T_{\mathrm{bip}}$
+interpolated with the face shape functions, and the gradient term using
+all element nodes.  For a Tet4, $1/L = 1/h$, the inverse distance from
+the face to the opposite node; the expression itself is general.  The
+assembly is
+\begin{lstlisting}
+lhs(n, c)        -= k dndx(ip,c,j) A_j        for all element nodes c
+lhs(n, side(c))  += lambda|A| N_c(ip)         for face nodes c
+rhs[n]           -= q_w
+\end{lstlisting}
+This is Mare-Nalu's \texttt{ScalarFluxPenaltyElemKernel}.
+
+\subsection{Why the matrix is nonsymmetric}
+
+The wall term is the CVFEM counterpart of a Nitsche (interior-penalty)
+boundary condition in its incomplete form: consistency and penalty terms
+but no adjoint term.  In a Galerkin method the adjoint term
+$-\int k\nabla v\cdot\mathbf{n}\,(T - T_w)$ restores symmetry; in CVFEM
+the test functions are piecewise constant over control volumes, their
+gradient is zero, and the term vanishes.  The gradient row of node $n$
+reaches every element node while no transpose entry exists, so the
+matrix is nonsymmetric.  CVFEM diffusion on non-simplex elements is
+nonsymmetric in general, so GMRES is the default solver and nothing is
+lost by accepting this.
+
+\subsection{Fields}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Field & Rank, size & Role \\
+\midrule
+\texttt{temperature} & node, 1 & unknown; initial 300 \\
+\texttt{tTmp} & node, 1 & increment $\delta T$ from the solve \\
+\texttt{thermal\_conductivity} & node, 1 & $k$; initial 1 \\
+\texttt{wall\_temperature} & face, ips per face & $T_w$ per wall part \\
+\texttt{linear\_system\_local\_ids} & node, 2 (int) & row and column local ids \\
+\bottomrule
+\end{tabular}
+\end{center}
+A field has one initial value, not one per part, so
+\texttt{wall\_temperature} is set per part with
+\texttt{field\_fill<DeviceSpace>} after the mesh is populated.
+
+\subsection{Driver set-up}
+
+\begin{lstlisting}
+LinearSystem linsys(bulk, localIds, comm);
+linsys.register_nodes(selectField(localIds));
+
+SolverAlgDriver driver(bulk, linsys);
+driver.add_algorithm<AssembleDiffusionScsElemAlg>(
+  INTERIOR, &tet4Block, coordinates, temperature, conductivity);
+for (wall : {surface_1, surface_2})
+  for (sideBlock : wall->subsets())
+    driver.add_algorithm<AssembleDiffusionScsPenaltyWallAlg>(
+      WALL, sideBlock, coordinates, temperature, wallTemperature,
+      conductivity, penaltyFactor);
+
+driver.initialize_connectivity();     // graph, finalize
+driver.execute();                     // zero, assemble, load_complete
+linsys.solve(x, "GMRES", "Jacobi", 1e-12, 5000, its);
+linsys.copy_tpetra_to_stk(x, tTmp);
+field_axpy<DeviceSpace>(1.0, tTmp, temperature, selectField(temperature));
+\end{lstlisting}
+
+\subsection{Verification}
+
+\texttt{HeatConductionSolveTest}: a Tet4 cube of half-width
+$L \approx \pi$, $T_w = 300$ on \texttt{surface\_1} ($z = L$) and $600$ on
+\texttt{surface\_2} ($z = -L$), adiabatic elsewhere, uniform $k = 1$,
+initial $T = 300$, RCB decomposition on read.  The exact solution is
+linear in $z$ and CVFEM reproduces linear fields exactly, so the discrete
+solution must match it to solver tolerance.  The test checks
+convergence, the maximum nodal error over owned and shared nodes, the
+linear residual, and the reduction of the reassembled residual after the
+update.
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+& 1 rank & 2 ranks \\
+\midrule
+GMRES iterations (Jacobi) & 107 & 107 \\
+$\max|T - T_{\mathrm{exact}}|$ & $1.38\times10^{-9}$ & $1.38\times10^{-9}$ \\
+linear relative residual & $9.64\times10^{-13}$ & $9.64\times10^{-13}$ \\
+$|R_0|$ & $2711.2$ & $2711.2$ \\
+$|R(T)|/|R_0|$ after update & $9.64\times10^{-13}$ & $9.64\times10^{-13}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The test writes \texttt{heat\_conduction\_solve.exo} for inspection.
+
+\section{Open Items Before More Complex Physics}
+
+\begin{enumerate}
+\item \textbf{GPU.}  Nothing has yet been compiled or run with CUDA or
+HIP (the Trilinos build is Kokkos Serial).  Needed: a CUDA/HIP build with
+STK debug checks; FE Tpetra device writes are unverified on a GPU.
+\item \textbf{Several contributions per key.}  A time term (an SCV
+integration) registered on the same block would have the key of the
+diffusion algorithm.  Mare-Nalu resolves this with one element solver
+algorithm per key holding a list of kernels (mass, diffusion, advection)
+that share the gather and a single \texttt{sum\_into}.  That pattern is
+the intended next step for mareX; a separate \texttt{AlgorithmType} per
+term is the simpler alternative.
+\item \textbf{Variable conductivity.}  With uniform $k$ the solution does
+not depend on $k$; a variable-$k$ exact solution is needed to test the
+conductivity path.
+\item \textbf{Ghost nodes.}  $T \mathrel{+}= \delta T$ updates row nodes
+only; aura nodes need a ghost update before algorithms that read them.
+\item \textbf{Element coverage.}  Hex8 and Wedge6 element classes (with
+the shifted gradient option for hexes, as \texttt{shiftedGradOp\_} in
+Mare-Nalu), and a debug check of the face permutation.
+\item \textbf{Solver input.}  Solver and preconditioner options from a
+parameter list rather than the caller.
+\end{enumerate}
+
+\end{document}

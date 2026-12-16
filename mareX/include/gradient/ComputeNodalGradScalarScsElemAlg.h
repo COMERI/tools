@@ -1,8 +1,15 @@
+/*------------------------------------------------------------------------*/
+/*  Copyright 2026 COMERI.                                                */
+/*  This software is released under the license detailed                  */
+/*  in the file, LICENSE, which is located in the top-level MareX         */
+/*  directory structure                                                   */
+/*------------------------------------------------------------------------*/
+
 #ifndef COMPUTE_NODAL_GRAD_SCALAR_SCS_ELEM_ALG_H
 #define COMPUTE_NODAL_GRAD_SCALAR_SCS_ELEM_ALG_H
 
-#include "Algorithm.h"
-#include "CVFEMElementTraits.h"
+#include "algorithm/Algorithm.h"
+#include "element/CVFEMElementTraits.h"
 
 #include <stk_mesh/base/BulkData.hpp>
 #include <stk_mesh/base/Field.hpp>
@@ -29,11 +36,12 @@ public:
 
   void execute() override;
 
-private:
-
+  // Public because it launches a device lambda (nvcc requirement).
   template <typename Element>
   void execute_element(
     const stk::mesh::Selector& selector);
+
+private:
 
   stk::mesh::BulkData& bulk_;
 

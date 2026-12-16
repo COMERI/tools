@@ -1,0 +1,341 @@
+/*------------------------------------------------------------------------*/
+/*  Copyright 2026 COMERI.                                                */
+/*  This software is released under the license detailed                  */
+/*  in the file, LICENSE, which is located in the top-level MareX         */
+/*  directory structure                                                   */
+/*------------------------------------------------------------------------*/
+
+#include "linear_system/LinearSystem.h"
+
+#include <BelosLinearProblem.hpp>
+#include <BelosSolverFactory.hpp>
+#include <BelosTpetraAdapter.hpp>
+
+#include <Ifpack2_Factory.hpp>
+
+#include <Teuchos_ParameterList.hpp>
+
+#include <stk_mesh/base/FieldParallel.hpp>
+#include <stk_mesh/base/GetEntities.hpp>
+#include <stk_mesh/base/GetNgpMesh.hpp>
+#include <stk_mesh/base/NgpForEachEntity.hpp>
+#include <stk_mesh/base/NgpMesh.hpp>
+#include <stk_mesh/base/MetaData.hpp>
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace mare{
+
+LinearSystem::
+LinearSystem(
+  stk::mesh::BulkData& bulk,
+  stk::mesh::Field<int>& localIds,
+  const Teuchos::RCP<const Teuchos::Comm<int>>& comm)
+  : bulk_(bulk),
+    localIds_(localIds),
+    comm_(comm)
+{
+  // nothing to do
+}
+
+void
+LinearSystem::register_nodes(
+  const stk::mesh::Selector& rowSelector)
+{
+  stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
+
+  rowSelector_ = rowSelector;
+
+  // Owned rows: locally owned nodes. Shared rows: shared nodes that another
+  // processor owns. Ghosted nodes get no row.
+  const stk::mesh::Selector s_owned =
+    stk::mesh::Selector(metaData.locally_owned_part())
+    & rowSelector;
+
+  const stk::mesh::Selector s_sharedNotOwned =
+    stk::mesh::Selector(metaData.globally_shared_part())
+    & !metaData.locally_owned_part()
+    & rowSelector;
+
+  std::vector<stk::mesh::Entity> ownedNodes;
+  std::vector<stk::mesh::Entity> sharedNodes;
+
+  stk::mesh::get_selected_entities(
+    s_owned,
+    bulk_.buckets(stk::topology::NODE_RANK),
+    ownedNodes);
+
+  stk::mesh::get_selected_entities(
+    s_sharedNotOwned,
+    bulk_.buckets(stk::topology::NODE_RANK),
+    sharedNodes);
+
+  auto byGlobalId =
+    [this](const stk::mesh::Entity a, const stk::mesh::Entity b) {
+      return bulk_.identifier(a) < bulk_.identifier(b);
+    };
+
+  std::sort(ownedNodes.begin(), ownedNodes.end(), byGlobalId);
+  std::sort(sharedNodes.begin(), sharedNodes.end(), byGlobalId);
+
+  // Row index = position in nodes_.
+  numOwned_ = ownedNodes.size();
+
+  nodes_ = ownedNodes;
+  nodes_.insert(nodes_.end(), sharedNodes.begin(), sharedNodes.end());
+
+  globalIds_.clear();
+  rowOfGlobalId_.clear();
+
+  for (std::size_t row = 0; row < nodes_.size(); ++row) {
+    const GO gid = static_cast<GO>(bulk_.identifier(nodes_[row]));
+    globalIds_.push_back(gid);
+    rowOfGlobalId_[gid] = static_cast<LO>(row);
+  }
+
+  // One empty column set per row.
+  connections_.assign(nodes_.size(), std::set<GO>());
+}
+
+void
+LinearSystem::add_connection(
+  stk::mesh::Entity rowNode,
+  stk::mesh::Entity columnNode)
+{
+  // Ghosted or unselected row nodes are an error; any column node is accepted.
+  const auto it =
+    rowOfGlobalId_.find(static_cast<GO>(bulk_.identifier(rowNode)));
+
+  if (it == rowOfGlobalId_.end()) {
+    throw std::runtime_error(
+      "LinearSystem::add_connection: row node is not registered");
+  }
+
+  connections_[it->second].insert(
+    static_cast<GO>(bulk_.identifier(columnNode)));
+}
+
+void
+LinearSystem::finalize()
+{
+  if (finalized_) {
+    throw std::runtime_error("LinearSystem::finalize: already finalized");
+  }
+
+  // Tpetra computes the global sizes.
+  const Tpetra::global_size_t invalid =
+    Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid();
+
+  // Owned rows come first in the owned+shared map, in the same order as in the
+  // owned map, so the owned rows of the two maps share local ids.
+  ownedMap_ =
+    Teuchos::rcp(new MapType(
+      invalid,
+      Teuchos::ArrayView<const GO>(globalIds_.data(), numOwned_),
+      0,
+      comm_));
+
+  ownedPlusSharedMap_ =
+    Teuchos::rcp(new MapType(
+      invalid,
+      Teuchos::ArrayView<const GO>(globalIds_.data(), globalIds_.size()),
+      0,
+      comm_));
+
+  importer_ =
+    Teuchos::rcp(new ImportType(ownedMap_, ownedPlusSharedMap_));
+
+  // Graph capacity per row: the longest row.
+  std::size_t maxEntriesPerRow = 0;
+  for (const auto& row : connections_) {
+    maxEntriesPerRow = std::max(maxEntriesPerRow, row.size());
+  }
+
+  graph_ =
+    Teuchos::rcp(new GraphType(
+      ownedMap_,
+      ownedPlusSharedMap_,
+      maxEntriesPerRow,
+      importer_));
+
+  // Shared rows are inserted locally; endAssembly() exports them to their
+  // owners and fills the graph.
+  graph_->beginAssembly();
+
+  for (std::size_t row = 0; row < connections_.size(); ++row) {
+    const std::vector<GO> columns(connections_[row].begin(),
+                                  connections_[row].end());
+
+    graph_->insertGlobalIndices(
+      globalIds_[row],
+      Teuchos::ArrayView<const GO>(columns.data(), columns.size()));
+  }
+
+  graph_->endAssembly();
+
+  // Matrix on the fixed graph; one zeroed right-hand-side column.
+  matrix_ = Teuchos::rcp(new MatrixType(graph_));
+
+  rhs_ = Teuchos::rcp(new VectorType(ownedMap_, importer_, 1, true));
+
+  // Store each node's row and column local id for the device kernels. The
+  // column ids belong to the column map that the matrix uses while it is open
+  // for assembly.
+  matrix_->beginAssembly();
+
+  const auto columnMap = matrix_->getColMap();
+
+  {
+    // Host write, once; synced to the device below.
+    auto idData = localIds_.data<stk::mesh::ReadWrite>();
+
+    for (std::size_t row = 0; row < nodes_.size(); ++row) {
+      auto id = idData.entity_values(nodes_[row]);
+      id(stk::mesh::ComponentIdx(0)) = static_cast<int>(row);
+      id(stk::mesh::ComponentIdx(1)) =
+        static_cast<int>(columnMap->getLocalElement(globalIds_[row]));
+    }
+  }
+
+  matrix_->endAssembly();
+
+  localIds_.sync_to_device();
+
+  finalized_ = true;
+}
+
+void
+LinearSystem::zero()
+{
+  // Values only; the graph and local ids do not change.
+  matrix_->beginAssembly();
+  matrix_->setAllToScalar(0.0);
+
+  rhs_->beginAssembly();
+  rhs_->putScalar(0.0);
+}
+
+void
+LinearSystem::load_complete()
+{
+  // ADD export of shared rows to owners; both end in the owned state.
+  matrix_->endAssembly();
+  rhs_->endAssembly();
+}
+
+bool
+LinearSystem::solve(
+  MultiVector& x,
+  const std::string& solverType,
+  const std::string& preconditionerType,
+  const double tolerance,
+  const int maxIterations,
+  int& numIterations)
+{
+  using OP = Tpetra::Operator<Scalar, LO, GO, Node>;
+  using RowMatrix = Tpetra::RowMatrix<Scalar, LO, GO, Node>;
+
+  // Right preconditioning, so the solver's residual is the true residual.
+  Teuchos::RCP<const RowMatrix> rowMatrix = matrix_;
+
+  Teuchos::RCP<Ifpack2::Preconditioner<Scalar, LO, GO, Node>> preconditioner =
+    Ifpack2::Factory::create<RowMatrix>("RELAXATION", rowMatrix);
+
+  Teuchos::ParameterList preconditionerParams;
+  preconditionerParams.set("relaxation: type", preconditionerType);
+
+  // Built on every solve: initialize() sets up structure, compute() reads the
+  // current matrix values.
+  preconditioner->setParameters(preconditionerParams);
+  preconditioner->initialize();
+  preconditioner->compute();
+
+  // The FE right-hand side is used as a plain MultiVector on the owned map.
+  Teuchos::RCP<MultiVector> rhs = rhs_;
+  Teuchos::RCP<MultiVector> solution =
+    Teuchos::rcpFromRef(x);
+
+  Teuchos::RCP<Belos::LinearProblem<Scalar, MultiVector, OP>> problem =
+    Teuchos::rcp(new Belos::LinearProblem<Scalar, MultiVector, OP>(
+      matrix_, solution, rhs));
+
+  problem->setRightPrec(preconditioner);
+  problem->setProblem();
+
+  Teuchos::RCP<Teuchos::ParameterList> solverParams =
+    Teuchos::rcp(new Teuchos::ParameterList);
+
+  // Tolerance is on the residual relative to the initial residual (Belos default).
+  solverParams->set("Convergence Tolerance", tolerance);
+  solverParams->set("Maximum Iterations", maxIterations);
+  solverParams->set("Verbosity",
+                    Belos::Errors + Belos::Warnings + Belos::FinalSummary);
+
+  // Solver chosen by name.
+  Belos::SolverFactory<Scalar, MultiVector, OP> factory;
+
+  Teuchos::RCP<Belos::SolverManager<Scalar, MultiVector, OP>> solver =
+    factory.create(solverType, solverParams);
+
+  solver->setProblem(problem);
+
+  const Belos::ReturnType result = solver->solve();
+
+  numIterations = solver->getNumIters();
+
+  return result == Belos::Converged;
+}
+
+void
+LinearSystem::copy_tpetra_to_stk(
+  const MultiVector& x,
+  stk::mesh::Field<double>& field)
+{
+  stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
+
+  // Nodes with a row: owned and shared nodes of the row selector.
+  const stk::mesh::Selector s_rows =
+    (metaData.locally_owned_part() | metaData.globally_shared_part())
+    & rowSelector_
+    & stk::mesh::selectField(field);
+
+  {
+    stk::mesh::NgpMesh& ngpMesh =
+      stk::mesh::get_updated_ngp_mesh(bulk_);
+
+    auto idData =
+      localIds_.data<
+        stk::mesh::ReadOnly,
+        stk::ngp::DeviceSpace>();
+
+    auto fieldData =
+      field.data<
+        stk::mesh::ReadWrite,
+        stk::ngp::DeviceSpace>();
+
+    auto xView = x.getLocalViewDevice(Tpetra::Access::ReadOnly);
+
+    // Local copy for the device lambda (no capture of this).
+    const LO numOwned = static_cast<LO>(numOwned_);
+
+    // Owned nodes take their value from x; shared nodes owned elsewhere are
+    // zeroed so the parallel sum below leaves them with the owner's value.
+    stk::mesh::for_each_entity_run(
+      ngpMesh,
+      stk::topology::NODE_RANK,
+      s_rows,
+      KOKKOS_LAMBDA(const stk::mesh::FastMeshIndex& index) {
+        const LO row =
+          idData.entity_values(index)(stk::mesh::ComponentIdx(0));
+
+        fieldData.entity_values(index)(stk::mesh::ComponentIdx(0)) =
+          row < numOwned ? xView(row, 0) : 0.0;
+      });
+  }
+
+  // Sum across shared nodes on the device.
+  stk::mesh::parallel_sum<stk::ngp::DeviceSpace>(bulk_, {&field});
+}
+
+} // namespace mare

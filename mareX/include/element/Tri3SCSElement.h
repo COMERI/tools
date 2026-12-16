@@ -1,7 +1,14 @@
+/*------------------------------------------------------------------------*/
+/*  Copyright 2026 COMERI.                                                */
+/*  This software is released under the license detailed                  */
+/*  in the file, LICENSE, which is located in the top-level MareX         */
+/*  directory structure                                                   */
+/*------------------------------------------------------------------------*/
+
 #ifndef TRI3_SCS_ELEMENT_H
 #define TRI3_SCS_ELEMENT_H
 
-#include "GeometryFunctions.h"
+#include "element/GeometryFunctions.h"
 
 #include <Kokkos_Core.hpp>
 
