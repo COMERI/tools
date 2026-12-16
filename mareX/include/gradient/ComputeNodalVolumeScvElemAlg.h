@@ -56,7 +56,7 @@ private:
   stk::mesh::Field<double>& coordinates_;
   stk::mesh::Field<double>& dualNodalVolume_;
 };
-  
+
 } // namespace mare
 
 #endif

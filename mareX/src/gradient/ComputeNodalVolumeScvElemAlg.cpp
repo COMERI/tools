@@ -80,7 +80,7 @@ void compute_element_scvol(
             static_cast<int>(elem));
 
       for (int node = 0; node < Element::nodesPerElement; ++node) {
-        
+
         auto coord =
           coordinatesData.entity_values(nodes[node]);
 
@@ -88,9 +88,9 @@ void compute_element_scvol(
           coordinates(node, dim) =
             coord(stk::mesh::ComponentIdx(dim));
         }
-        
+
       }
-      
+
       // Compute element geometry.
       Element::determinant(coordinates,
                            scvVolume);
@@ -103,13 +103,13 @@ void compute_element_scvol(
         const int node = Element::ip_node(ip);
         localDualNodalVolume[node] += scvVolume(ip);
       }
-      
+
       // Accumulate the element contribution into the
       // nodal volume field.
       for (int node = 0; node < Element::nodesPerElement; ++node) {
         auto dnVolume =
           dualNodalVolumeData.entity_values(nodes[node]);
-        
+
         Kokkos::atomic_add(&dnVolume(stk::mesh::ComponentIdx(0)),
                            localDualNodalVolume[node]);
       }
@@ -137,7 +137,7 @@ void
 ComputeNodalVolumeScvElemAlg::execute()
 {
   stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-  
+
   // Select locally owned elements belonging to all parts
   // associated with this algorithm.
   stk::mesh::Selector s_locally_owned_union =
@@ -151,7 +151,7 @@ ComputeNodalVolumeScvElemAlg::execute()
         stk::topology::TETRAHEDRON_4);
 
   execute_element<cvfem::Tet4SCVElement>(s_tet4);
-  
+
   // Computed field current in device memory; synchronize to host only for I/O.
 }
 
@@ -221,4 +221,4 @@ ComputeNodalVolumeScvElemAlg::execute_element<
   cvfem::Tet4SCVElement>(
     const stk::mesh::Selector& selector);
 
-} // namespace mare  
+} // namespace mare

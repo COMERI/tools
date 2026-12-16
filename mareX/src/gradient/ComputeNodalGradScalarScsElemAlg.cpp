@@ -72,7 +72,7 @@ void compute_element_gradient(
     ptr,
     Element::numScsIp,
     Element::spatialDim);
-  
+
   ptr += areaVecBytes / sizeof(double);
 
   typename Element::ShapeFcnView shapeFcn(
@@ -83,11 +83,11 @@ void compute_element_gradient(
   // The shape functions at the SCS integration points do not depend on the
   // element, so they are filled once per thread.
   Element::shape_fcn(shapeFcn);
-  
+
   Kokkos::parallel_for(
     Kokkos::TeamThreadRange(team, 0_entity, numElements),
     [&](const stk::mesh::EntityIdx elem)
-    {    
+    {
       // Get the element's connected nodes.
       stk::mesh::NgpMesh::ConnectedNodes nodes =
         ngpMesh
@@ -105,7 +105,7 @@ void compute_element_gradient(
         Element::nodesPerElement];
 
       for (int node = 0; node < Element::nodesPerElement; ++node) {
-        
+
         auto coord =
           coordinatesData.entity_values(nodes[node]);
 
@@ -113,7 +113,7 @@ void compute_element_gradient(
           coordinates(node, dim) =
             coord(stk::mesh::ComponentIdx(dim));
         }
-        
+
         auto dnv =
           dualNodalVolumeData.entity_values(nodes[node]);
         invDualNodalVolume[node] = 1.0 / dnv(0_comp);
@@ -130,23 +130,23 @@ void compute_element_gradient(
       // Accumulate the element contribution at each
       // SCS integration point.
       double localGradient[Element::nodesPerElement][Element::spatialDim] = {};
-  
+
       for (int ip = 0; ip < Element::numScsIp; ++ip) {
 
         // left/right nodes
         const int nodeL = Element::lrscv(ip, 0);
         const int nodeR = Element::lrscv(ip, 1);
-        
+
         const double weightL = invDualNodalVolume[nodeL];
         const double weightR = invDualNodalVolume[nodeR];
-        
+
         double tScsIp = 0.0;
         for (int  ic = 0; ic < Element::nodesPerElement; ++ic) {
           tScsIp += scalarQ[ic] * shapeFcn(ip, ic);
         }
- 
+
         for (int dim = 0; dim < Element::spatialDim; ++dim) {
-          const double tScsIpAreaVec = tScsIp * areaVec(ip, dim); 
+          const double tScsIpAreaVec = tScsIp * areaVec(ip, dim);
           localGradient[nodeL][dim] += tScsIpAreaVec * weightL;
           localGradient[nodeR][dim] -= tScsIpAreaVec * weightR;
         }
@@ -156,7 +156,7 @@ void compute_element_gradient(
       // nodal gradient field.
       for (int node = 0; node < Element::nodesPerElement; ++node) {
         auto grad = gradScalarQData.entity_values(nodes[node]);
-        
+
         for (int dim = 0; dim < Element::spatialDim; ++dim) {
           Kokkos::atomic_add(&grad(stk::mesh::ComponentIdx(dim)),
                              localGradient[node][dim]);
@@ -164,7 +164,7 @@ void compute_element_gradient(
       }
     });
 }
-  
+
 } // namespace
 
 
@@ -189,7 +189,7 @@ void
 ComputeNodalGradScalarScsElemAlg::execute()
 {
   stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-    
+
   // Select locally owned elements belonging to all parts
   // associated with this algorithm.
   stk::mesh::Selector s_locally_owned_union =
@@ -232,7 +232,7 @@ ComputeNodalGradScalarScsElemAlg::execute_element(
     scalarQ_.data<
       stk::mesh::ReadOnly,
       DeviceSpace>();
-  
+
   // Output field is read-write.
   auto gradScalarQData =
     gradScalarQ_.data<

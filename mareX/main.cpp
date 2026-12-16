@@ -25,6 +25,7 @@
 #include <stk_mesh/base/GetNgpField.hpp>
 #include <stk_mesh/base/GetNgpMesh.hpp>
 #include <stk_mesh/base/NgpMesh.hpp>
+#include <stk_mesh/base/NgpFieldBLAS.hpp>
 
 #include <stk_util/parallel/Parallel.hpp>
 
@@ -65,7 +66,7 @@ main(int argc, char** argv)
 
       // extract parameters
       const std::string meshFile = argv[1];
-      
+
       // gradT_scv is either Int dT/dxj dV (true) or Int dT/dxj / Int dV (false)
       if ( std::string(argv[2]) != "true" && std::string(argv[2]) != "false" ) {
         if (myRank == 0) {
@@ -73,14 +74,14 @@ main(int argc, char** argv)
         }
       }
       const bool computeScvVolumeIntegral = (std::string(argv[2]) == "true");
-      
+
       // Create the STK mesh.
       stk::io::StkMeshIoBroker io(comm);
 
       io.add_mesh_database(
         meshFile,
         stk::io::READ_MESH);
-      
+
       // Read mesh metadata, but do not populate bulk data yet.
       io.create_input_mesh();
 
@@ -102,7 +103,7 @@ main(int argc, char** argv)
         result = 1;
       }
       else {
- 
+
         // Declare the nodal temperature field.
         stk::mesh::Field<double>& temperature =
           metaData.declare_field<double>(
@@ -143,28 +144,37 @@ main(int argc, char** argv)
         // ... and put it on the mesh
         stk::mesh::put_field_on_entire_mesh(
           dualNodalVolume);
-        
+
         // Declare the nodal fake unity field (manages gradT_scv volume integration).
-        const double unity = 1.0;
         stk::mesh::Field<double>& unityField =
           metaData.declare_field<double>(
             stk::topology::NODE_RANK,
             "unity_field");
 
-        // ... and put it on the mesh (no interface for initialValue and put_field_on_entire_mesh)
-        stk::mesh::put_field_on_mesh(
-          unityField, metaData.universal_part(), &unity);
-        
+        // ... and put it on the mesh
+        stk::mesh::put_field_on_entire_mesh(
+          unityField);
+
         // Populate the mesh.
         io.populate_bulk_data();
-	stk::mesh::BulkData& bulk = io.bulk_data();
+        stk::mesh::BulkData& bulk = io.bulk_data();
+
+        // Coordinates are written on the host by the mesh reader; explicit sync to
+        // the device (data<>() would also copy them on first device access).
+        coordinates->sync_to_device();
+
+        // Set the unity field on the device.
+        stk::mesh::field_fill<stk::ngp::DeviceSpace>(
+          1.0,
+          unityField,
+          stk::mesh::selectField(unityField));
 
         // extract ngpMesh
         stk::mesh::NgpMesh& ngpMesh = stk::mesh::get_updated_ngp_mesh(bulk);
 
         // extract nDim
         const unsigned nDim = metaData.spatial_dimension();
-        
+
         // extract fields
         auto coordinatesData =
           coordinates->data<stk::mesh::ReadOnly,
@@ -182,7 +192,7 @@ main(int argc, char** argv)
         //
         const double T0 = 100.0;
         const double ax[3] = {2.0, 3.0, 4.0};
-               
+
         // Set temperature at the nodes.
         stk::mesh::Selector nodeSelector =
           metaData.universal_part()
@@ -196,35 +206,28 @@ main(int argc, char** argv)
         {
           auto coords = coordinatesData.entity_values(node);
           auto temp = temperatureData.entity_values(node);
-          
+
           double sum = T0;
           for (unsigned int dim = 0; dim < nDim; ++dim) {
             sum += ax[dim] * coords(stk::mesh::ComponentIdx(dim));
           }
-          
+
           temp(0_comp) = sum;
         });
 
         //==============================================================
-        // sync_to_device? coordinates and temperature are handled via
-        // myField->data<>. unityField, not yet managed on device...
-        //==============================================================
-
-        unityField.sync_to_device();
-        
-        //==============================================================
         // Two types of Algorithm: Interior and boundary (wall)
         //==============================================================
-        
+
         const mare::AlgorithmType intAlgType = mare::INTERIOR;
         const mare::AlgorithmType bcAlgType = mare::WALL;
-        
+
         //==============================================================
         // Interior Algorithms operates on Tet4 elements; boundary Tri3
         //==============================================================
 
         stk::mesh::Part* interiorPart = metaData.get_part("block_1");
-        
+
         // Calculate dual nodal volumes.
         mare::ComputeNodalVolumeDriver dnvDriver(
           bulk,
@@ -270,7 +273,7 @@ main(int argc, char** argv)
         // add all of the wall parts
         for (const std::string& name : {"surface_1", "surface_2", "surface_3", "surface_4", "surface_5", "surface_6"}) {
           stk::mesh::Part* boundaryPart = metaData.get_part(name);
-          
+
           // proceed: the first surface builds the wall algorithm, the rest add their part
           gradScsDriver.add_algorithm<mare::ComputeNodalGradScalarScsBoundaryAlg>(
             bcAlgType,
@@ -291,17 +294,18 @@ main(int argc, char** argv)
         dualNodalVolume.sync_to_host();
         gradTemperature.sync_to_host();
         gradTemperatureScs.sync_to_host();
-        
-	// Write the results to an Exodus database.
-	const std::string outputFile =
-	  "cvfem_dnv_gradt_test.exo";
-	
-	const size_t outputFileIndex =
-	  io.create_output_mesh(outputFile,
-				stk::io::WRITE_RESULTS);	
-	
-	// Output fields.
-	io.add_field(outputFileIndex,
+        unityField.sync_to_host();
+
+        // Write the results to an Exodus database.
+        const std::string outputFile =
+          "cvfem_dnv_gradt_test.exo";
+
+        const size_t outputFileIndex =
+          io.create_output_mesh(outputFile,
+                                stk::io::WRITE_RESULTS);
+
+        // Output fields.
+        io.add_field(outputFileIndex,
                      dualNodalVolume);
 
         io.add_field(outputFileIndex,
@@ -309,23 +313,23 @@ main(int argc, char** argv)
 
         io.add_field(outputFileIndex,
                      temperature);
-	
-	io.add_field(outputFileIndex,
-		     gradTemperature);	
 
-	io.add_field(outputFileIndex,
-		     gradTemperatureScs);	
-	
-	// Write the mesh and the initial field definitions.
-	io.write_output_mesh(outputFileIndex);
-	
-	// Write one transient result step.
-	io.begin_output_step(outputFileIndex,
-			     0.0);
-	
-	io.write_defined_output_fields(outputFileIndex);
-	
-	io.end_output_step(outputFileIndex);
+        io.add_field(outputFileIndex,
+                     gradTemperature);
+
+        io.add_field(outputFileIndex,
+                     gradTemperatureScs);
+
+        // Write the mesh and the initial field definitions.
+        io.write_output_mesh(outputFileIndex);
+
+        // Write one transient result step.
+        io.begin_output_step(outputFileIndex,
+                             0.0);
+
+        io.write_defined_output_fields(outputFileIndex);
+
+        io.end_output_step(outputFileIndex);
 
         //=============================================
         // Check the result using a traditional host-side
@@ -333,14 +337,14 @@ main(int argc, char** argv)
         // operation and does not benefit materially from
         // device-side execution.
         //=============================================
-        
+
         double maxError[2] ={};
         unsigned long numNodes = 0;
-        
+
         stk::mesh::Selector checkSelector =
           metaData.universal_part()
           & stk::mesh::selectField(gradTemperature);
-        
+
         const stk::mesh::BucketVector& checkBuckets =
           bulk.get_buckets(stk::topology::NODE_RANK,
                            checkSelector);
@@ -361,11 +365,11 @@ main(int argc, char** argv)
         auto gradTemperatureScsData =
           gradTemperatureScs.data<stk::mesh::ReadOnly,
                                   stk::ngp::HostSpace>();
-        
+
         for (stk::mesh::Bucket* bucket : checkBuckets) {
-          
+
           for (size_t i = 0; i < bucket->size(); ++i) {
-            
+
             stk::mesh::Entity node = (*bucket)[i];
 
             auto gradSCV = gradTemperatureData.entity_values(node);
@@ -376,7 +380,7 @@ main(int argc, char** argv)
               ? dualNodalVolumeData.entity_values(node)
               : unityFieldData.entity_values(node);
             const double dnvScale = dnvScaling(0_comp);
-            
+
             double error[2] ={};
             for (unsigned int dim = 0; dim < nDim; ++dim) {
               error[0] = std::max(error[0],
@@ -384,66 +388,66 @@ main(int argc, char** argv)
               error[1] = std::max(error[1],
                                   std::abs(gradSCS(stk::mesh::ComponentIdx(dim)) - ax[dim]));
             }
-            
+
             maxError[0] = std::max(maxError[0], error[0]);
             maxError[1] = std::max(maxError[1], error[1]);
             ++numNodes;
           }
         }
-        
+
         // Reduce the error across MPI ranks.
         double globalMaxError[2] = {};
-	stk::all_reduce_max(comm,
-			    &maxError[0],
-			    &globalMaxError[0],
-			    2);
-	
-	unsigned long globalNumNodes = 0;
-	stk::all_reduce_sum(comm,
-			    &numNodes,
-			    &globalNumNodes,
-			    1);
+        stk::all_reduce_max(comm,
+                            &maxError[0],
+                            &globalMaxError[0],
+                            2);
+
+        unsigned long globalNumNodes = 0;
+        stk::all_reduce_sum(comm,
+                            &numNodes,
+                            &globalNumNodes,
+                            1);
 
         // Report the result.
-	if (myRank == 0) {
-	  
-	  std::cout
-	    << "\n"
-	    << "CVFEM nodal temperature-gradient SCV/SCS test\n"
-	    << "---------------------------------------------\n"
-	    << "Temperature:\n"
-	    << "  T = "
-	    << T0
-	    << " + "
-	    << ax[0] << " x + "
-	    << ax[1] << " y + "
-	    << ax[2] << " z\n\n";
-	  
-	  std::cout
-	    << "Expected gradient:\n"
-	    << "  ("
-	    << ax[0] << ", "
-	    << ax[1] << ", "
-	    << ax[2] << ")\n\n";
-	  
-	  std::cout
-	    << "Nodes checked: "
-	    << globalNumNodes
-	    << "\n";
-	  
-	  std::cout
-	    << std::setprecision(12)
-	    << "Maximum error SCV/SCS: "
-	    << globalMaxError[0]
+        if (myRank == 0) {
+
+          std::cout
+            << "\n"
+            << "CVFEM nodal temperature-gradient SCV/SCS test\n"
+            << "---------------------------------------------\n"
+            << "Temperature:\n"
+            << "  T = "
+            << T0
+            << " + "
+            << ax[0] << " x + "
+            << ax[1] << " y + "
+            << ax[2] << " z\n\n";
+
+          std::cout
+            << "Expected gradient:\n"
+            << "  ("
+            << ax[0] << ", "
+            << ax[1] << ", "
+            << ax[2] << ")\n\n";
+
+          std::cout
+            << "Nodes checked: "
+            << globalNumNodes
+            << "\n";
+
+          std::cout
+            << std::setprecision(12)
+            << "Maximum error SCV/SCS: "
+            << globalMaxError[0]
             << "/"
             << globalMaxError[1]
-	    << "\n\n";
-	  
-	  std::cout
-	    << "Wrote results to: "
-	    << outputFile
-	    << "\n";
-	}
+            << "\n\n";
+
+          std::cout
+            << "Wrote results to: "
+            << outputFile
+            << "\n";
+        }
       }
     }
   }

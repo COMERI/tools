@@ -34,7 +34,7 @@ AlgorithmDriver(
   stk::mesh::Field<double>& field)
   : bulk_(bulk),
     field_(field)
-{  
+{
   // nothing to do
 }
 

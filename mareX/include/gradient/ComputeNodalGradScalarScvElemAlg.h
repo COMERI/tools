@@ -35,7 +35,7 @@ public:
   ~ComputeNodalGradScalarScvElemAlg() = default;
 
   void execute() override;
-  
+
   // Public because it launches a device lambda (nvcc requirement).
   template <typename Element>
   void execute_element(

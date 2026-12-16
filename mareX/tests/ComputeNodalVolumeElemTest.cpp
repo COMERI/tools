@@ -77,9 +77,6 @@ main(int argc, char** argv)
     }
     else {
 
-      // Synchronize mesh coordinates to the execution space.
-      coordinates->sync_to_device();
- 
       // Declare the nodal dual-volume field.
       stk::mesh::Field<double>& dualNodalVolume =
         metaData.declare_field<double>(
@@ -94,6 +91,10 @@ main(int argc, char** argv)
 
       stk::mesh::BulkData& bulk = io.bulk_data();
 
+      // Coordinates are written on the host by the mesh reader; explicit sync to
+      // the device (data<>() would also copy them on first device access).
+      coordinates->sync_to_device();
+
       // Select Tet4 elements.
       stk::mesh::Part& tet4Part =
         metaData.get_topology_root_part(
@@ -103,13 +104,13 @@ main(int argc, char** argv)
       mare::ComputeNodalVolumeDriver dnvDriver(
         bulk,
         dualNodalVolume);
-      
+
       dnvDriver.add_algorithm<mare::ComputeNodalVolumeScvElemAlg>(
         intAlgType,
         &tet4Part,
         *coordinates,
         dualNodalVolume);
-      
+
       dnvDriver.execute();
 
       // Synchronize before host-side inspection.
@@ -124,7 +125,7 @@ main(int argc, char** argv)
 
       // Sum the dual nodal volumes on the host.
       double spdTotalVolume = 0.0;
-      
+
       stk::mesh::Selector checkSelector =
         metaData.locally_owned_part()
         & stk::mesh::selectField(dualNodalVolume);

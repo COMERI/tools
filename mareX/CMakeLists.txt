@@ -104,7 +104,7 @@ function(add_cvfem_unit_test test_name)
         PRIVATE
         MARE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
-    
+
     target_link_libraries(${test_name}
         PRIVATE
             ${MARE_LIBRARIES}

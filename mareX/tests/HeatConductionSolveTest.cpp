@@ -1,0 +1,406 @@
+/*------------------------------------------------------------------------*/
+/*  Copyright 2026 COMERI.                                                */
+/*  This software is released under the license detailed                  */
+/*  in the file, LICENSE, which is located in the top-level MareX         */
+/*  directory structure                                                   */
+/*------------------------------------------------------------------------*/
+
+#include "algorithm/AlgorithmType.h"
+#include "diffusion/AssembleDiffusionScsElemAlg.h"
+#include "diffusion/AssembleDiffusionScsPenaltyWallAlg.h"
+#include "linear_system/LinearSystem.h"
+#include "algorithm/SolverAlgDriver.h"
+#include "element/Tri3SCSElement.h"
+
+#include <Kokkos_Core.hpp>
+
+#include <Teuchos_DefaultMpiComm.hpp>
+
+#include <Tpetra_MultiVector.hpp>
+
+#include <stk_io/StkMeshIoBroker.hpp>
+
+#include <Ioss_Property.h>
+
+#include <stk_mesh/base/BulkData.hpp>
+#include <stk_mesh/base/Field.hpp>
+#include <stk_mesh/base/FieldParallel.hpp>
+#include <stk_mesh/base/MetaData.hpp>
+#include <stk_mesh/base/NgpFieldBLAS.hpp>
+#include <stk_mesh/base/Selector.hpp>
+
+#include <stk_util/parallel/Parallel.hpp>
+#include <stk_util/parallel/ParallelReduce.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+// Steady heat conduction on the Tet4 cube [-L, L]^3: 300 on surface_1 (z = L),
+// 600 on surface_2 (z = -L) and adiabatic on all others. The exact solution is
+// linear in z.
+
+int
+main(int argc, char** argv)
+{
+  // Initialize MPI/STK and Kokkos.
+  stk::ParallelMachine comm =
+    stk::parallel_machine_init(&argc, &argv);
+
+  Kokkos::initialize(argc, argv);
+
+  int result = 0;
+
+  {
+    const int myRank =
+      stk::parallel_machine_rank(comm);
+
+    // Read the mesh.
+    std::string meshFile =
+      std::string(MARE_SOURCE_DIR) + "/mesh/3d_tet4_taylor_green_0p4.exo";
+
+    // type(s) of algorithm(s)
+    const mare::AlgorithmType intAlgType = mare::INTERIOR;
+    const mare::AlgorithmType bcAlgType = mare::WALL;
+
+    // Problem definition.
+    const std::vector<std::pair<std::string, double>> walls = {
+      {"surface_1", 300.0},
+      {"surface_2", 600.0}};
+    const double initialTemperature = 300.0;
+    const double initialConductivity = 1.0;
+    const double penaltyFactor = 2.0;
+
+    // Mesh half-width (the mesh's pi, not precise pi).
+    const double halfWidth = 3.1415900000000008;
+
+    // Exact solution: surface_1 value at z = L, surface_2 value at z = -L.
+    const double tTop = walls[0].second;
+    const double tBottom = walls[1].second;
+    auto exactTemperature = [&](const double z) {
+      return 0.5 * (tTop + tBottom) + 0.5 * (tTop - tBottom) * z / halfWidth;
+    };
+
+    // The wall flux is consistent, so the linear field is reproduced exactly.
+    const double errorTolerance = 1.0e-6;
+
+    // Solver controls.
+    const std::string solverType = "GMRES";
+    const std::string preconditionerType = "Jacobi";
+    const double solverTolerance = 1.0e-12;
+    const int maxIterations = 5000;
+
+    stk::io::StkMeshIoBroker io(comm);
+
+    // Decompose the serial mesh when run on more than one rank.
+    io.property_add(Ioss::Property("DECOMPOSITION_METHOD", "RCB"));
+
+    io.add_mesh_database(
+      meshFile,
+      stk::io::READ_MESH);
+
+    io.create_input_mesh();
+
+    stk::mesh::MetaData& metaData = io.meta_data();
+
+    // Get the coordinate field supplied by the mesh.
+    stk::mesh::Field<double>* coordinates =
+      metaData.get_field<double>(
+        stk::topology::NODE_RANK,
+        "coordinates");
+
+    // Get the wall parts.
+    std::vector<stk::mesh::Part*> wallParts;
+    for (const auto& wall : walls) {
+      stk::mesh::Part* wallPart = metaData.get_part(wall.first);
+      if (wallPart == nullptr) {
+        if (myRank == 0) {
+          std::cerr
+            << "ERROR: Could not find part " << wall.first << ".\n";
+        }
+        result = 1;
+      }
+      wallParts.push_back(wallPart);
+    }
+
+    if (coordinates == nullptr) {
+      if (myRank == 0) {
+        std::cerr
+          << "ERROR: Could not find coordinates field.\n";
+      }
+      result = 1;
+    }
+    else if (result == 0) {
+
+      // Declare the field that holds each node's row and column in the
+      // linear system.
+      stk::mesh::Field<int>& localIds =
+        metaData.declare_field<int>(
+          stk::topology::NODE_RANK,
+          "linear_system_local_ids");
+
+      stk::mesh::put_field_on_entire_mesh(
+        localIds,
+        2);
+
+      // Declare the nodal temperature field.
+      stk::mesh::Field<double>& temperature =
+        metaData.declare_field<double>(
+          stk::topology::NODE_RANK,
+          "temperature");
+
+      stk::mesh::put_field_on_entire_mesh(
+        temperature);
+
+      // Declare the nodal temperature increment from the linear solve.
+      stk::mesh::Field<double>& tTmp =
+        metaData.declare_field<double>(
+          stk::topology::NODE_RANK,
+          "tTmp");
+
+      stk::mesh::put_field_on_entire_mesh(
+        tTmp);
+
+      // Declare the nodal thermal conductivity.
+      stk::mesh::Field<double>& conductivity =
+        metaData.declare_field<double>(
+          stk::topology::NODE_RANK,
+          "thermal_conductivity");
+
+      stk::mesh::put_field_on_entire_mesh(
+        conductivity);
+
+      // Declare the wall temperature at each SCS integration point of a face.
+      stk::mesh::Field<double>& wallTemperature =
+        metaData.declare_field<double>(
+          stk::topology::FACE_RANK,
+          "wall_temperature");
+
+      constexpr int numWallIp = mare::cvfem::Tri3SCSElement::numScsIp;
+
+      for (stk::mesh::Part* wallPart : wallParts) {
+        stk::mesh::put_field_on_mesh(
+          wallTemperature,
+          *wallPart,
+          numWallIp,
+          nullptr);
+      }
+
+      // Populate the mesh.
+      io.populate_bulk_data();
+
+      stk::mesh::BulkData& bulk = io.bulk_data();
+
+      // Coordinates are written on the host by the mesh reader; explicit sync to
+      // the device (data<>() would also copy them on first device access).
+      coordinates->sync_to_device();
+
+      // Set the initial temperature and the conductivity on the device.
+      stk::mesh::field_fill<stk::ngp::DeviceSpace>(
+        initialTemperature,
+        temperature,
+        stk::mesh::selectField(temperature));
+
+      stk::mesh::field_fill<stk::ngp::DeviceSpace>(
+        initialConductivity,
+        conductivity,
+        stk::mesh::selectField(conductivity));
+
+      // Set each wall's temperature on the execution space (a field has one
+      // initial value, so per-part values are filled here).
+      for (std::size_t k = 0; k < walls.size(); ++k) {
+        stk::mesh::field_fill<stk::ngp::DeviceSpace>(
+          walls[k].second,
+          wallTemperature,
+          stk::mesh::Selector(*wallParts[k]));
+      }
+
+      // Select Tet4 elements.
+      stk::mesh::Part& tet4Part =
+        metaData.get_topology_root_part(
+          stk::topology::TETRAHEDRON_4);
+
+      // Create the linear system with a row for each owned and shared node.
+      Teuchos::RCP<const Teuchos::Comm<int>> teuchosComm =
+        Teuchos::rcp(new Teuchos::MpiComm<int>(comm));
+
+      mare::LinearSystem linsys(
+        bulk,
+        localIds,
+        teuchosComm);
+
+      linsys.register_nodes(
+        stk::mesh::selectField(localIds));
+
+      // Assemble the interior conduction and the wall temperature.
+      mare::SolverAlgDriver driver(
+        bulk,
+        linsys);
+
+      driver.add_algorithm<mare::AssembleDiffusionScsElemAlg>(
+        intAlgType,
+        &tet4Part,
+        *coordinates,
+        temperature,
+        conductivity);
+
+      // add the sideblocks of all of the wall parts
+      for (stk::mesh::Part* wallPart : wallParts) {
+        for (stk::mesh::Part* sideBlock : wallPart->subsets()) {
+          // the first sideblock of a face:element pair builds its wall
+          // algorithm, the rest add their part
+          driver.add_algorithm<mare::AssembleDiffusionScsPenaltyWallAlg>(
+            bcAlgType,
+            sideBlock,
+            *coordinates,
+            temperature,
+            wallTemperature,
+            conductivity,
+            penaltyFactor);
+        }
+      }
+
+      driver.initialize_connectivity();
+
+      // Assemble the residual at the initial temperature.
+      driver.execute();
+
+      Teuchos::Array<double> initialResidualNorm(1);
+      linsys.rhs()->norm2(initialResidualNorm());
+
+      // Solve for the temperature increment, starting from zero.
+      mare::LinearSystem::MultiVector x(
+        linsys.owned_map(),
+        1);
+
+      x.putScalar(0.0);
+
+      int numIterations = 0;
+
+      const bool converged =
+        linsys.solve(
+          x,
+          solverType,
+          preconditionerType,
+          solverTolerance,
+          maxIterations,
+          numIterations);
+
+      // Residual of the linear solve, relative to its right-hand side.
+      double relativeResidual = 0.0;
+      {
+        mare::LinearSystem::MultiVector residual(
+          linsys.owned_map(),
+          1);
+
+        linsys.matrix()->apply(x, residual);
+
+        residual.update(1.0, *linsys.rhs(), -1.0);
+
+        Teuchos::Array<double> residualNorm(1);
+        residual.norm2(residualNorm());
+
+        relativeResidual = residualNorm[0] / initialResidualNorm[0];
+      }
+
+      // Copy the increment to tTmp and update T += tTmp on the execution space.
+      linsys.copy_tpetra_to_stk(x, tTmp);
+
+      stk::mesh::field_axpy<stk::ngp::DeviceSpace>(
+        1.0,
+        tTmp,
+        temperature,
+        stk::mesh::selectField(temperature));
+
+      // Reassemble: the residual at the updated temperature should vanish.
+      driver.execute();
+
+      Teuchos::Array<double> finalResidualNorm(1);
+      linsys.rhs()->norm2(finalResidualNorm());
+
+      const double residualReduction =
+        finalResidualNorm[0] / initialResidualNorm[0];
+
+      // Temperature was last written on the device; explicit sync to the host
+      // for the error check and output.
+      temperature.sync_to_host();
+
+      // Largest difference from the exact solution over owned and shared
+      // nodes, read on the host.
+      double localError = 0.0;
+      {
+        auto coordinatesData = coordinates->data<stk::mesh::ReadOnly, stk::ngp::HostSpace>();
+        auto temperatureData = temperature.data<stk::mesh::ReadOnly, stk::ngp::HostSpace>();
+
+        const stk::mesh::BucketVector& buckets =
+          bulk.get_buckets(
+            stk::topology::NODE_RANK,
+            (metaData.locally_owned_part() | metaData.globally_shared_part())
+            & stk::mesh::selectField(localIds));
+
+        for (stk::mesh::Bucket* bucket : buckets) {
+          for (size_t i = 0; i < bucket->size(); ++i) {
+            stk::mesh::Entity node = (*bucket)[i];
+            const double t =
+              temperatureData.entity_values(node)(stk::mesh::ComponentIdx(0));
+            const double z =
+              coordinatesData.entity_values(node)(stk::mesh::ComponentIdx(2));
+            localError =
+              std::max(localError, std::abs(t - exactTemperature(z)));
+          }
+        }
+      }
+
+      double maxError = 0.0;
+      stk::all_reduce_max(comm, &localError, &maxError, 1);
+
+      // Write the temperature to an Exodus database.
+      const std::string outputFile =
+        "heat_conduction_solve.exo";
+
+      const size_t outputFileIndex =
+        io.create_output_mesh(outputFile,
+                              stk::io::WRITE_RESULTS);
+
+      io.add_field(outputFileIndex,
+                   temperature);
+
+      io.write_output_mesh(outputFileIndex);
+
+      io.begin_output_step(outputFileIndex,
+                           0.0);
+
+      io.write_defined_output_fields(outputFileIndex);
+
+      io.end_output_step(outputFileIndex);
+
+      if (myRank == 0) {
+        std::cout << std::setprecision(6) << std::scientific;
+        std::cout << "converged:         " << converged << "\n";
+        std::cout << "iterations:        " << numIterations << "\n";
+        std::cout << "max |T - Texact|:  " << maxError << "\n";
+        std::cout << "linear residual:   " << relativeResidual << "\n";
+        std::cout << "initial |R|:       " << initialResidualNorm[0] << "\n";
+        std::cout << "|R(T)| / |R0|:     " << residualReduction << "\n";
+      }
+
+      if (!converged || maxError > errorTolerance || relativeResidual > 1.0e-8
+          || residualReduction > 1.0e-8) {
+        result = 1;
+      }
+    }
+
+    if (myRank == 0) {
+      std::cout << (result == 0 ? "PASS" : "FAIL") << std::endl;
+    }
+  }
+
+  Kokkos::finalize();
+  stk::parallel_machine_finalize();
+
+  return result;
+}
