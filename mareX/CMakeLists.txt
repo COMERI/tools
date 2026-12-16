@@ -54,11 +54,11 @@ set(MARE_LIBRARIES
 # for the MARE algorithms.
 #
 set(APP_SOURCES
-    src/AlgorithmDriver.cpp
-    src/ComputeNodalVolumeElemAlg.cpp
-    src/ComputeNodalGradScalarScvElemAlg.cpp
-    src/ComputeNodalGradScalarScsElemAlg.cpp
-    src/ComputeNodalGradScalarScsBoundaryAlg.cpp
+    src/algorithm/AlgorithmDriver.cpp
+    src/gradient/ComputeNodalVolumeScvElemAlg.cpp
+    src/gradient/ComputeNodalGradScalarScvElemAlg.cpp
+    src/gradient/ComputeNodalGradScalarScsElemAlg.cpp
+    src/gradient/ComputeNodalGradScalarScsBoundaryAlg.cpp
 )
 
 add_executable(mare
@@ -123,8 +123,8 @@ endfunction()
 # nodal volume
 add_cvfem_unit_test(cvfem_nodal_volume_unit_test
     tests/ComputeNodalVolumeElemTest.cpp
-    src/ComputeNodalVolumeElemAlg.cpp
-    src/AlgorithmDriver.cpp
+    src/gradient/ComputeNodalVolumeScvElemAlg.cpp
+    src/algorithm/AlgorithmDriver.cpp
 )
 
 add_test(
@@ -135,9 +135,9 @@ add_test(
 # nodal SCV gradTemp
 add_cvfem_unit_test(cvfem_grad_temperature_unit_test
     tests/ComputeGradTemperatureElemTest.cpp
-    src/ComputeNodalGradScalarScvElemAlg.cpp
-    src/ComputeNodalVolumeElemAlg.cpp
-    src/AlgorithmDriver.cpp
+    src/gradient/ComputeNodalGradScalarScvElemAlg.cpp
+    src/gradient/ComputeNodalVolumeScvElemAlg.cpp
+    src/algorithm/AlgorithmDriver.cpp
 )
 
 add_test(
@@ -148,13 +148,27 @@ add_test(
 # nodal SCS gradTemp
 add_cvfem_unit_test(cvfem_grad_temperature_scs_unit_test
     tests/ComputeGradTemperatureScsElemTest.cpp
-    src/ComputeNodalGradScalarScsElemAlg.cpp
-    src/ComputeNodalGradScalarScsBoundaryAlg.cpp
-    src/ComputeNodalVolumeElemAlg.cpp
-    src/AlgorithmDriver.cpp
+    src/gradient/ComputeNodalGradScalarScsElemAlg.cpp
+    src/gradient/ComputeNodalGradScalarScsBoundaryAlg.cpp
+    src/gradient/ComputeNodalVolumeScvElemAlg.cpp
+    src/algorithm/AlgorithmDriver.cpp
 )
 
 add_test(
     NAME cvfem_grad_temperature_scs
     COMMAND cvfem_grad_temperature_scs_unit_test
+)
+
+# heat conduction solve
+add_cvfem_unit_test(cvfem_heat_conduction_solve_unit_test
+    tests/HeatConductionSolveTest.cpp
+    src/linear_system/LinearSystem.cpp
+    src/algorithm/SolverAlgDriver.cpp
+    src/diffusion/AssembleDiffusionScsElemAlg.cpp
+    src/diffusion/AssembleDiffusionScsPenaltyWallAlg.cpp
+)
+
+add_test(
+    NAME cvfem_heat_conduction_solve
+    COMMAND cvfem_heat_conduction_solve_unit_test
 )

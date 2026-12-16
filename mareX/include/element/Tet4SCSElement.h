@@ -1,7 +1,14 @@
+/*------------------------------------------------------------------------*/
+/*  Copyright 2026 COMERI.                                                */
+/*  This software is released under the license detailed                  */
+/*  in the file, LICENSE, which is located in the top-level MareX         */
+/*  directory structure                                                   */
+/*------------------------------------------------------------------------*/
+
 #ifndef TET4_SCS_ELEMENT_H
 #define TET4_SCS_ELEMENT_H
 
-#include "GeometryFunctions.h"
+#include "element/GeometryFunctions.h"
 
 #include <Kokkos_Core.hpp>
 
@@ -19,6 +26,7 @@ struct Tet4SCSElement
   static constexpr int nodesPerElement = 4;
   static constexpr int numScsIp        = 6;
   static constexpr int spatialDim      = 3;
+  static constexpr int numFaces        = 4;
 
   using ExecSpace =
     stk::ngp::ExecSpace;
@@ -77,6 +85,18 @@ struct Tet4SCSElement
   {
     return sizeof(double)
       * numScsIp
+      * nodesPerElement
+      * spatialDim;
+  }
+
+  // Face scratch depends on the face element class (FaceElement), whose SCS
+  // points are the face integration points.
+  template <typename FaceElement>
+  static constexpr std::size_t
+  face_dndx_scratch_size()
+  {
+    return sizeof(double)
+      * FaceElement::numScsIp
       * nodesPerElement
       * spatialDim;
   }
@@ -268,6 +288,200 @@ struct Tet4SCSElement
       {five36ths,     thirteen36ths, thirteen36ths}}; // surf 6    2->3
 
     return intgLoc[ip][dim];
+  }
+
+  // Reference node locations: node_location(node, dim) is the dim-th
+  // reference coordinate of element node node.
+  KOKKOS_FUNCTION
+  static double node_location(
+    const int node,
+    const int dim)
+  {
+    const double nodeLoc[nodesPerElement][spatialDim] = {
+      {0.0, 0.0, 0.0},
+      {1.0, 0.0, 0.0},
+      {0.0, 1.0, 0.0},
+      {0.0, 0.0, 1.0}};
+
+    return nodeLoc[node][dim];
+  }
+
+  // side_node_ordinal: the element node of face node faceNode on face
+  // faceOrdinal (Exodus/STK side numbering). The face node order gives an
+  // outward area vector. Every face is a Tri3.
+  //
+  //   face 0 : nodes 0 1 3      face 2 : nodes 0 3 2
+  //   face 1 : nodes 1 2 3      face 3 : nodes 0 2 1
+  KOKKOS_FUNCTION
+  static int side_node_ordinal(
+    const int faceOrdinal,
+    const int faceNode)
+  {
+    const int sideNodes[numFaces][3] = {
+      {0, 1, 3},
+      {1, 2, 3},
+      {0, 3, 2},
+      {0, 2, 1}};
+
+    return sideNodes[faceOrdinal][faceNode];
+  }
+
+  // face_ip_node: the element node that owns face integration point ip.
+  template <typename FaceElement>
+  KOKKOS_FUNCTION
+  static int face_ip_node(
+    const int faceOrdinal,
+    const int ip)
+  {
+    return side_node_ordinal(faceOrdinal, FaceElement::ip_node(ip));
+  }
+
+  // face_ip_locations: the reference coordinates of the integration points of
+  // face faceOrdinal, location[ip][dim], the face element's SCS points mapped
+  // through the reference locations of the face's nodes.
+  template <typename FaceElement>
+  KOKKOS_FUNCTION
+  static void face_ip_locations(
+    const int faceOrdinal,
+    double location[FaceElement::numScsIp][spatialDim])
+  {
+    constexpr int numFaceIp = FaceElement::numScsIp;
+    constexpr int nodesPerFace = FaceElement::nodesPerElement;
+
+    double shapeData[numFaceIp * nodesPerFace];
+
+    typename FaceElement::ShapeFcnView shape(
+      shapeData,
+      numFaceIp,
+      nodesPerFace);
+
+    FaceElement::shape_fcn(shape);
+
+    for (int ip = 0; ip < numFaceIp; ++ip) {
+      for (int dim = 0; dim < spatialDim; ++dim) {
+        double sum = 0.0;
+        for (int faceNode = 0; faceNode < nodesPerFace; ++faceNode) {
+          sum +=
+            shape(ip, faceNode)
+            * node_location(side_node_ordinal(faceOrdinal, faceNode), dim);
+        }
+        location[ip][dim] = sum;
+      }
+    }
+  }
+
+  // Reference derivatives dN/dxi of the shape functions at the reference
+  // point (xi, eta, zeta): deriv[node][reference direction].
+  KOKKOS_FUNCTION
+  static void shape_fcn_derivatives(
+    const double xi,
+    const double eta,
+    const double zeta,
+    double deriv[nodesPerElement][spatialDim])
+  {
+    // N0 = 1 - xi - eta - zeta, N1 = xi, N2 = eta, N3 = zeta.
+    (void)xi;
+    (void)eta;
+    (void)zeta;
+
+    const double d[nodesPerElement][spatialDim] = {
+      {-1.0, -1.0, -1.0},
+      { 1.0,  0.0,  0.0},
+      { 0.0,  1.0,  0.0},
+      { 0.0,  0.0,  1.0}};
+
+    for (int node = 0; node < nodesPerElement; ++node) {
+      for (int ref = 0; ref < spatialDim; ++ref) {
+        deriv[node][ref] = d[node][ref];
+      }
+    }
+  }
+
+  // Physical shape-function derivatives at the reference point
+  // (xi, eta, zeta) through the isoparametric Jacobian:
+  // grad[node][dim] = sum_ref dN/dxi_ref * dxi_ref/dx_dim.
+  KOKKOS_FUNCTION
+  static void grad_op_at(
+    const CoordinatesView& coordinates,
+    const double xi,
+    const double eta,
+    const double zeta,
+    double grad[nodesPerElement][spatialDim])
+  {
+    double deriv[nodesPerElement][spatialDim];
+    shape_fcn_derivatives(xi, eta, zeta, deriv);
+
+    // J[dim][ref] = dx_dim/dxi_ref
+    double J[spatialDim][spatialDim] = {};
+    for (int node = 0; node < nodesPerElement; ++node) {
+      for (int dim = 0; dim < spatialDim; ++dim) {
+        for (int ref = 0; ref < spatialDim; ++ref) {
+          J[dim][ref] += coordinates(node, dim) * deriv[node][ref];
+        }
+      }
+    }
+
+    const double det =
+        J[0][0] * (J[1][1] * J[2][2] - J[1][2] * J[2][1])
+      - J[0][1] * (J[1][0] * J[2][2] - J[1][2] * J[2][0])
+      + J[0][2] * (J[1][0] * J[2][1] - J[1][1] * J[2][0]);
+
+    const double invDet = 1.0 / det;
+
+    // invJ[ref][dim] = dxi_ref/dx_dim
+    double invJ[spatialDim][spatialDim];
+    invJ[0][0] = (J[1][1] * J[2][2] - J[1][2] * J[2][1]) * invDet;
+    invJ[0][1] = (J[0][2] * J[2][1] - J[0][1] * J[2][2]) * invDet;
+    invJ[0][2] = (J[0][1] * J[1][2] - J[0][2] * J[1][1]) * invDet;
+    invJ[1][0] = (J[1][2] * J[2][0] - J[1][0] * J[2][2]) * invDet;
+    invJ[1][1] = (J[0][0] * J[2][2] - J[0][2] * J[2][0]) * invDet;
+    invJ[1][2] = (J[0][2] * J[1][0] - J[0][0] * J[1][2]) * invDet;
+    invJ[2][0] = (J[1][0] * J[2][1] - J[1][1] * J[2][0]) * invDet;
+    invJ[2][1] = (J[0][1] * J[2][0] - J[0][0] * J[2][1]) * invDet;
+    invJ[2][2] = (J[0][0] * J[1][1] - J[0][1] * J[1][0]) * invDet;
+
+    for (int node = 0; node < nodesPerElement; ++node) {
+      for (int dim = 0; dim < spatialDim; ++dim) {
+        double sum = 0.0;
+        for (int ref = 0; ref < spatialDim; ++ref) {
+          sum += deriv[node][ref] * invJ[ref][dim];
+        }
+        grad[node][dim] = sum;
+      }
+    }
+  }
+
+  // Physical shape-function derivatives at the integration points of face
+  // faceOrdinal: dndx(face ip, node, dim).
+  template <typename FaceElement>
+  KOKKOS_FUNCTION
+  static void face_grad_op(
+    const int faceOrdinal,
+    const CoordinatesView& coordinates,
+    const DndxView& dndx)
+  {
+    constexpr int numFaceIp = FaceElement::numScsIp;
+
+    double location[numFaceIp][spatialDim];
+    face_ip_locations<FaceElement>(faceOrdinal, location);
+
+    for (int ip = 0; ip < numFaceIp; ++ip) {
+
+      double grad[nodesPerElement][spatialDim];
+
+      grad_op_at(
+        coordinates,
+        location[ip][0],
+        location[ip][1],
+        location[ip][2],
+        grad);
+
+      for (int node = 0; node < nodesPerElement; ++node) {
+        for (int dim = 0; dim < spatialDim; ++dim) {
+          dndx(ip, node, dim) = grad[node][dim];
+        }
+      }
+    }
   }
 };
 

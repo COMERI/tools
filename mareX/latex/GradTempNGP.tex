@@ -5,10 +5,16 @@
 \usepackage{geometry}
 \usepackage{listings}
 \usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{microtype}
 
 \geometry{margin=1in}
 
-\title{Design of a Kokkos-Based CVFEM Nodal Temperature Gradient Algorithm}
+\setlength{\emergencystretch}{3em}
+
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,breaklines=true}
+
+\title{mareX Design Note:\\ CVFEM Nodal Scalar Gradient, SCV Form}
 \author{}
 \date{}
 
@@ -18,432 +24,283 @@
 
 \section{Overview}
 
-This document describes the design of a stand-alone
-control-volume finite-element method (CVFEM) algorithm for
-computing the nodal temperature gradient in a Kokkos-based
-STK mesh application.
+This document describes the design of the device-resident
+control-volume finite-element method (CVFEM) algorithm that computes
+the nodal gradient of a scalar $\phi$ from sub-control-volume (SCV)
+integration, \texttt{ComputeNodalGradScalarScvElemAlg}, and the
+dual-nodal-volume algorithm it depends on,
+\texttt{ComputeNodalVolumeScvElemAlg}.  The sub-control-surface (SCS,
+Green--Gauss) form and the \texttt{AlgorithmDriver} design are covered in
+the companion document \emph{CVFEM Nodal Scalar Gradient, SCS Form}.
 
-The implementation is intentionally independent of the existing
-MareNalu algorithm hierarchy.  The design separates three
-responsibilities:
+The design separates three responsibilities:
 
 \begin{enumerate}
-\item the physics algorithm, which manages mesh parts and
-orchestrates the calculation;
-\item the CVFEM element implementation, which provides
-element-specific operations; and
-\item the Kokkos execution model, which maps mesh buckets to
-Kokkos teams and elements to team threads.
+\item the algorithm, which manages mesh parts and orchestrates the
+calculation;
+\item the CVFEM element class, which provides element-specific
+operations; and
+\item the Kokkos execution model, which maps mesh buckets to Kokkos
+teams and elements to team threads.
 \end{enumerate}
 
-The initial implementation supports the Tet4 SCV element.
-Hex8 SCV support will be added using the same interface.
+Zeroing the output field and summing it across shared nodes are not
+done by the algorithm: they belong to the \texttt{AlgorithmDriver} that
+owns it (Section~\ref{sec:driver}).
+
+The implementation supports the Tet4 SCV element.  Hex8 SCV support
+will be added through the same element interface.
+
+\section{Discrete Operator}
+
+For node $i$ with dual (control) volume $V_i$, the SCV gradient is the
+volume average of the element gradient over the sub-control volumes that
+belong to node $i$:
+\begin{equation}
+\nabla\phi_i
+=
+\frac{1}{V_i}
+\sum_{e \ni i}
+\sum_{s \in \mathrm{scv}(e,i)}
+\left(
+\sum_{j \in e}
+\frac{\partial N_j}{\partial x_k}\Big|_{s}\,\phi_j
+\right)
+V_s,
+\qquad
+V_i = \sum_{e \ni i}\sum_{s \in \mathrm{scv}(e,i)} V_s .
+\end{equation}
+The algorithm divides by $V_i$ in-line: each element contribution is
+weighted by $V_s/V_i$ before it is accumulated, so no normalization step
+follows the parallel sum.
+
+\paragraph{Integrated variant.}
+If a unity field is passed in place of the dual nodal volume, the same
+algorithm returns the integrated gradient
+$\int_{V_i}\nabla\phi\,dV$.  The application (\texttt{main.cpp}) selects
+this with its \texttt{scvInt} argument.
+
+\paragraph{Dual nodal volume.}
+$V_i$ is computed by \texttt{ComputeNodalVolumeScvElemAlg}, which sums
+the SCV volumes $V_s$ to their owning nodes with the same execution
+pattern.
 
 \section{Algorithm Object}
 
-A single
-\texttt{ComputeNodalGradTemperatureAlg}
-object represents one nodal-temperature-gradient algorithm.
-
-The object contains references to the mesh and the fields required
-by the calculation:
+One \texttt{ComputeNodalGradScalarScvElemAlg} object represents the
+calculation for all of its parts.  It holds references to
 
 \begin{itemize}
-\item coordinates;
-\item temperature; and
-\item nodal temperature gradient.
+\item \texttt{coordinates} (read only);
+\item \texttt{dualNodalVolume} (read only; or a unity field);
+\item \texttt{scalarQ}, the scalar $\phi$ (read only); and
+\item \texttt{gradScalarQ}, the nodal gradient (accumulated).
 \end{itemize}
 
-The algorithm also contains a single vector,
-
-$$
-\texttt{partVec\_},
-$$
-
-containing all mesh parts to which the algorithm applies.
-
-Thus, multiple element parts do not require multiple algorithm
-objects.  When the algorithm is registered for another part, that
-part is appended to the existing \texttt{partVec\_}.
+All parts the algorithm applies to are held in the single
+\texttt{partVec\_} inherited from \texttt{Algorithm}.  Registering the
+algorithm for another part appends that part; multiple element parts do
+not need multiple algorithm objects.
 
 \section{Element-Type Dispatch}
 
-The algorithm supports multiple element topologies while retaining
-a single part vector.
+Topology dispatch is explicit in \texttt{execute()}.  The locally owned
+selector is built from all parts and then restricted to one topology:
 
-The topology is therefore selected explicitly in
-\texttt{execute()}.
-
-For example, the locally owned element selector is first constructed
-from all parts:
-
-\begin{verbatim}
-s_locally_owned_union =
-locally_owned_part()
-& selectUnion(partVec_);
-\end{verbatim}
-
-The selector is then restricted to a particular topology:
-
-\begin{verbatim}
-s_tet4 =
-s_locally_owned_union
-& get_topology_root_part(TETRAHEDRON_4);
-\end{verbatim}
-
-The Tet4 implementation is subsequently invoked through
-
-\begin{verbatim}
+\begin{lstlisting}
+s_locally_owned_union = locally_owned_part() & selectUnion(partVec_);
+s_tet4 = s_locally_owned_union & get_topology_root_part(TETRAHEDRON_4);
 execute_element<Tet4SCVElement>(s_tet4);
-\end{verbatim}
+\end{lstlisting}
 
-The same structure will be used for Hex8:
+A Hex8 branch would add
+\texttt{execute\_element<Hex8SCVElement>(s\_hex8)}.  A topology without a
+branch is skipped silently; a host-side check for unsupported topologies
+is an open item.
 
-\begin{verbatim}
-execute_element<Hex8SCVElement>(s_hex8);
-\end{verbatim}
+The kernel launcher \texttt{execute\_element} is a public member: nvcc
+does not allow an extended (\texttt{KOKKOS\_LAMBDA}) lambda inside a
+private or protected member function.
 
-Topology dispatch is deliberately visible in the main algorithm
-rather than being hidden inside the templated execution routine.
+\section{Field Access and Synchronization}
+\label{sec:sync}
 
-\section{Nodal Output Initialization}
+Fields are accessed through STK's \texttt{data<Tag, Space>()} interface:
 
-The nodal gradient field is an output of the algorithm.
+\begin{lstlisting}
+auto coordinatesData = coordinates_.data<stk::mesh::ReadOnly,  DeviceSpace>();
+auto scalarQData     = scalarQ_.data<stk::mesh::ReadOnly,      DeviceSpace>();
+auto gradData        = gradScalarQ_.data<stk::mesh::ReadWrite, DeviceSpace>();
+\end{lstlisting}
 
-Before the element calculations begin, the field is initialized to
-zero.
+\texttt{ReadOnly} syncs the data to the requested space if the other
+space is marked modified, and marks nothing; \texttt{ReadWrite} syncs
+and marks the requested space modified.  The design premise is
+\emph{device residency}: data reaches the device once (by these calls or
+by explicit syncs at setup), every algorithm then runs on the device, and
+only output returns to the host.  In steady operation the sync inside
+\texttt{data<>()} is therefore a check of the modified flag.
 
-The initialization selector is
-
-\begin{verbatim}
-s_all_nodes =
-selectUnion(partVec_)
-& selectField(gradTemperature_);
-\end{verbatim}
-
-The locally-owned restriction is deliberately not included in this
-selector.  A locally owned element can contribute to a shared node,
-so the nodal output must be initialized on all applicable nodes.
-
-The output field is then made available to the device before the
-device calculation.
-
-\section{Read-Only and Read-Write Field Access}
-
-Field access follows the STK NGP read/write convention.
-
-The coordinates and temperature fields are dependencies of the
-algorithm and are not modified:
-
-\begin{verbatim}
-auto coordinatesData =
-coordinates_.data<
-stk::mesh::ReadOnly,
-stk::ngp::DeviceSpace>();
-
-auto temperatureData =
-temperature_.data<
-stk::mesh::ReadOnly,
-stk::ngp::DeviceSpace>();
-\end{verbatim}
-
-The nodal temperature-gradient field is populated by the algorithm
-and is therefore accessed as read-write:
-
-\begin{verbatim}
-auto gradTemperatureData =
-gradTemperature_.data<
-stk::mesh::ReadWrite,
-stk::ngp::DeviceSpace>();
-\end{verbatim}
-
-The distinction between read-only and read-write fields establishes
-the access contract of the algorithm.
-
-The algorithm is responsible for synchronization of the output
-field that it creates and populates.  Synchronization of read-only
-input fields is outside the responsibility of this algorithm.
+A field's host and device data objects must not be alive at the same
+time.  Each is acquired immediately before use and goes out of scope
+when the launch is complete; STK debug builds trap violations.
 
 \section{Bucket-Based Kokkos Execution}
 
-The execution model follows the STK NGP bucket-access pattern.
+The algorithm obtains the bucket ids of the selected elements,
 
-The algorithm first obtains the bucket IDs associated with the
-selected element topology:
-
-\begin{verbatim}
+\begin{lstlisting}
 stk::NgpVector<unsigned> bucketIds =
-ngpMesh.get_bucket_ids(
-stk::topology::ELEM_RANK,
-selector);
-\end{verbatim}
+  ngpMesh.get_bucket_ids(stk::topology::ELEM_RANK, selector);
+\end{lstlisting}
 
-A single Kokkos \texttt{TeamPolicy} launch is then used for all
-selected buckets.
-
-The fundamental mapping is
-
-$$
-\boxed{\text{one Kokkos team} = \text{one mesh bucket}}
-$$
-
-rather than
-
-$$
-\text{one Kokkos team} = \text{one element}.
-$$
-
-Within each bucket, the elements are distributed among the team
-threads using
-
-\begin{verbatim}
-Kokkos::TeamThreadRange
-\end{verbatim}
-
-This produces a nested execution structure:
-
-$$
-\text{TeamPolicy}
-\longrightarrow
-\text{bucket}
-\longrightarrow
-\text{TeamThreadRange}
-\longrightarrow
-\text{element}.
-$$
-
-This avoids a host-side loop over buckets followed by a separate
-device kernel launch for every bucket.
+and launches one \texttt{TeamPolicy} over all of them:
+\begin{gather*}
+\boxed{\text{one Kokkos team} = \text{one mesh bucket}}\\
+\text{TeamPolicy}\rightarrow\text{bucket}\rightarrow
+\text{TeamThreadRange}\rightarrow\text{element}.
+\end{gather*}
+This avoids a host loop over buckets with a kernel launch per bucket.
 
 \section{CVFEM Element Interface}
 
-Element-specific CVFEM operations are contained in dedicated
-element types.
-
-The SCV and SCS element types are separate abstractions.  An SCV
-element provides SCV operations, while an SCS element will provide
-SCS operations.
-
-For the current Tet4 SCV implementation, the element provides:
+Element operations live in the element class; SCV and SCS classes are
+separate.  \texttt{Tet4SCVElement} provides
 
 \begin{itemize}
-\item element coordinates;
-\item shape-function derivatives, \texttt{dndx};
-\item SCV volumes; and
-\item the mapping from SCV integration point to its associated
-element node.
+\item \texttt{grad\_op(coordinates, dndx)}: shape-function derivatives at
+the SCV integration points;
+\item \texttt{determinant(coordinates, scvVolume)}: SCV volumes;
+\item \texttt{ip\_node(ip)}: the node that owns SCV integration point
+\texttt{ip};
+\item \texttt{shape\_fcn(shapeFcn)} and \texttt{ip\_location(ip, dim)}:
+shape functions at the reference SCV points; and
+\item the view types \texttt{CoordinatesView}, \texttt{DndxView},
+\texttt{ScvVolumeView} and \texttt{ShapeFcnView}.
 \end{itemize}
 
-The element interface is represented by
-
-\begin{verbatim}
-Tet4SCVElement
-\end{verbatim}
-
-and the corresponding Hex8 implementation will be
-
-\begin{verbatim}
-Hex8SCVElement.
-\end{verbatim}
+All operations are \texttt{KOKKOS\_FUNCTION}s, with tables held in local
+arrays so that they are callable on the device.  The algorithm contains
+no Tet4- or Hex8-specific geometry.
 
 \section{Element Scratch Storage}
 
-Scratch storage is associated with the element type, but the
-algorithm allocates only the portions required by the operations
-that it performs.
-
-The element therefore exposes independent scratch-size functions:
-
-\begin{verbatim}
-coordinates_scratch_size()
-dndx_scratch_size()
-scv_volume_scratch_size()
-\end{verbatim}
-
-There is intentionally no single aggregate
-\texttt{scratch\_size()} function.
-
-For the current nodal temperature-gradient calculation, all three
-storage requirements are needed:
-
-$$
-S_{\mathrm{total}}
-=
-S_{\mathrm{coordinates}}
-+
-S_{\mathrm{dndx}}
-+
-S_{\mathrm{scv}}.
-$$
-
-A different algorithm that only requires coordinates and SCV volume
-can allocate
-
-$$
-S_{\mathrm{coordinates}}
-+
-S_{\mathrm{scv}},
-$$
-
-without allocating storage for \texttt{dndx}.
-
-This allows the element type to describe all of its available data
-while allowing each algorithm to determine its actual scratch
-requirements.
+The element exposes independent scratch sizes,
+\begin{lstlisting}
+coordinates_scratch_size()  dndx_scratch_size()  scv_volume_scratch_size()
+\end{lstlisting}
+and there is intentionally no aggregate \texttt{scratch\_size()}.  The
+gradient needs all three,
+$
+S = S_{\mathrm{coordinates}} + S_{\mathrm{dndx}} + S_{\mathrm{scv}},
+$
+while the dual-nodal-volume algorithm allocates only
+$S_{\mathrm{coordinates}} + S_{\mathrm{scv}}$.  Scratch is per thread and
+is mapped once per thread, then reused for every element that thread
+processes; the scratch pointer is advanced only when another view
+follows.
 
 \section{Element Calculation}
 
-For each element, the calculation proceeds as follows.
+For each element:
 
 \begin{enumerate}
-\item Obtain the connected element nodes.
-\item Gather nodal coordinates from the read-only coordinates
-field.
-\item Gather nodal temperature from the read-only temperature
-field.
-\item Compute the element shape-function derivatives.
-\item Compute the SCV volumes.
-\item Evaluate the temperature gradient at the SCV integration
-points.
-\item Weight each contribution by its corresponding SCV volume.
-\item Accumulate the resulting contribution into the nodal
-gradient field.
+\item obtain the element's nodes;
+\item gather coordinates, $1/V_i$ and $\phi$ at the nodes;
+\item compute \texttt{dndx} (\texttt{grad\_op}) and SCV volumes
+(\texttt{determinant});
+\item at each SCV point, form $\nabla\phi$ and add
+$\nabla\phi\,V_s/V_i$ to the local gradient of its node
+(\texttt{ip\_node});
+\item add the local gradient to the nodal field with
+\texttt{Kokkos::atomic\_add}.
 \end{enumerate}
 
-The element operations themselves are supplied by the element type:
+Elements are processed concurrently, so the nodal accumulation is
+atomic; the element first forms its local contribution so that the
+atomics stay outside the integration-point loop.
 
-\begin{verbatim}
-Element::compute_dndx(...)
-Element::compute_scv_volume(...)
-Element::ip_node(...)
-\end{verbatim}
+\section{Driver: Zeroing and MPI Assembly}
+\label{sec:driver}
 
-Consequently, the algorithm does not contain Tet4-specific or
-Hex8-specific geometric calculations.
+The algorithm is owned by a driver.  The gradient driver,
+\texttt{ComputeNodalGradScalarDriver}, and the volume driver,
+\texttt{ComputeNodalVolumeDriver}, both use the \texttt{AlgorithmDriver}
+defaults:
 
-\section{Concurrent Nodal Accumulation}
+\begin{lstlisting}
+pre_work():  field_fill<DeviceSpace>(0.0, field_, selectField(field_));
+execute():   every algorithm, in AlgorithmType order
+post_work(): parallel_sum<DeviceSpace>(bulk_, {&field_});
+\end{lstlisting}
 
-Multiple elements can contribute to the same nodal gradient.
-Because elements are processed concurrently on the device, the
-element contribution is accumulated using atomic operations:
-
-\begin{verbatim}
-Kokkos::atomic_add(...)
-\end{verbatim}
-
-The element first forms its local contribution and then performs
-the atomic nodal accumulation.
-
-This keeps the atomic operation outside the integration-point
-calculation and limits the number of atomic updates.
-
-\section{MPI Assembly}
-
-The device calculation produces the local contribution to the
-nodal gradient.
-
-After the device calculation is complete, the output field is
-synchronized to the host and STK's parallel reduction is used to
-combine contributions to shared nodes:
-
-\begin{verbatim}
-stk::mesh::parallel_sum(
-bulk_,
-{&gradTemperature_});
-\end{verbatim}
-
-The overall operation is therefore
-
+The zeroing selector is \texttt{selectField(field\_)}, not restricted to
+locally owned nodes: a locally owned element contributes to shared
+nodes, so the output must be zeroed wherever it is defined.  The
+parallel sum runs on the device.  The overall operation is
 $$
 \boxed{
-\text{initialize}
+\text{zero (device)}
 \rightarrow
-\text{device element calculation}
+\text{element calculation (device)}
 \rightarrow
-\text{host synchronization}
-\rightarrow
-\text{MPI sum}
+\text{MPI sum (device)}
 }
 $$
+and the result stays on the device; it is synchronized to the host only
+for output.
 
 \section{Overall Execution Structure}
 
-The complete algorithm has the following conceptual structure:
-
-\begin{verbatim}
-execute()
+\begin{lstlisting}
+driver.execute()
 |
-+-- construct locally-owned element selector
++-- pre_work: zero gradScalarQ on device
 |
-+-- construct nodal output selector
-|
-+-- zero gradTemperature
-|
-+-- synchronize gradTemperature to device
-|
-+-- select Tet4 elements
-|     |
++-- algorithm.execute()
+|     +-- locally owned selector, restricted to Tet4
 |     +-- execute_element<Tet4SCVElement>()
-|            |
-|            +-- obtain bucket IDs
-|            +-- one Kokkos team per bucket
+|            +-- bucket ids; one team per bucket
 |            +-- TeamThreadRange over elements
-|            +-- element CVFEM operations
-|            +-- atomic nodal accumulation
+|            +-- grad_op, determinant, ip_node
+|            +-- atomic nodal accumulation (weighted by 1/V_i)
 |
-+-- select Hex8 elements
-|     |
-|     +-- execute_element<Hex8SCVElement>()
-|            |
-|            +-- same execution structure
-|
-+-- synchronize gradTemperature to host
-|
-+-- MPI parallel_sum
-\end{verbatim}
++-- post_work: parallel_sum on device
+\end{lstlisting}
 
 \section{Design Principles}
 
-The implementation follows these principles:
-
 \begin{enumerate}
-\item One algorithm object can operate on multiple mesh parts.
-\item A single \texttt{partVec\_} is used for all supported
-element types.
+\item One algorithm object operates on multiple parts through a single
+\texttt{partVec\_}.
 \item Topology dispatch is explicit in \texttt{execute()}.
-\item One Kokkos team represents one mesh bucket.
-\item Elements within a bucket are processed with
-\texttt{TeamThreadRange}.
-\item Element operations are separated from algorithm orchestration.
-\item SCV and SCS element types remain distinct.
-\item Scratch requirements are exposed independently for each
-element operation.
-\item Read-only and read-write field access is explicitly declared.
-\item The algorithm owns synchronization of the output field that
-it creates and populates.
-\item Read-only input-field synchronization is not owned by this
-algorithm.
-\item MPI assembly is performed after the device calculation.
+\item One Kokkos team represents one bucket; elements are distributed
+with \texttt{TeamThreadRange}.
+\item Element operations are separated from algorithm orchestration;
+SCV and SCS element classes are distinct.
+\item Scratch requirements are exposed per operation.
+\item Read-only and read-write access is declared explicitly through
+\texttt{data<Tag, Space>()}.
+\item Data is device resident; host access is for output only.
+\item The driver, not the algorithm, zeroes the output and performs the
+MPI sum, both on the device.
+\item Kernel launchers are public (nvcc requirement).
 \end{enumerate}
 
-\section{Initial Implementation Scope}
+\section{Verification}
 
-The initial implementation is intentionally limited to Tet4 SCV
-operations:
+The unit tests impose a linear field $\phi = a + \mathbf{b}\cdot\mathbf{x}$
+on the Tet4 cube and compare the nodal gradient with $\mathbf{b}$ to a
+tolerance of $10^{-10}$ (\texttt{ComputeGradTemperatureElemTest}), and the
+total dual volume with the domain volume
+(\texttt{ComputeNodalVolumeElemTest}).
 
-$$
-\text{Tet4 SCV}
-\quad\rightarrow\quad
-\left\{
-\texttt{dndx},
-\texttt{scv\_volume}
-\right\}.
-$$
+\section{Scope}
 
-Hex8 SCV support will subsequently implement the same interface.
-
-SCS operations are outside the scope of the current nodal
-temperature-gradient calculation and will be introduced through a
-separate SCS element type.
+The implementation is limited to Tet4 SCV operations,
+$\text{Tet4 SCV}\rightarrow\{\texttt{dndx}, \texttt{scv\_volume}\}$.
+Hex8 SCV support will implement the same interface.  The current
+\texttt{grad\_op} uses the fact that Tet4 gradients are constant; a Hex8
+class must evaluate them at each SCV point.
 
 \end{document}

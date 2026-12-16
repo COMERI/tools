@@ -1,9 +1,16 @@
+/*------------------------------------------------------------------------*/
+/*  Copyright 2026 COMERI.                                                */
+/*  This software is released under the license detailed                  */
+/*  in the file, LICENSE, which is located in the top-level MareX         */
+/*  directory structure                                                   */
+/*------------------------------------------------------------------------*/
+
 #ifndef ALGORITHM_DRIVER_H
 #define ALGORITHM_DRIVER_H
 
-#include "Algorithm.h"
+#include "algorithm/Algorithm.h"
 
-#include "AlgorithmType.h"
+#include "algorithm/AlgorithmType.h"
 
 #include <stk_mesh/base/BulkData.hpp>
 #include <stk_mesh/base/Field.hpp>

@@ -1,4 +1,11 @@
-#include "ComputeNodalGradScalarScvElemAlg.h"
+/*------------------------------------------------------------------------*/
+/*  Copyright 2026 COMERI.                                                */
+/*  This software is released under the license detailed                  */
+/*  in the file, LICENSE, which is located in the top-level MareX         */
+/*  directory structure                                                   */
+/*------------------------------------------------------------------------*/
+
+#include "gradient/ComputeNodalGradScalarScvElemAlg.h"
 
 #include <Kokkos_Core.hpp>
 
