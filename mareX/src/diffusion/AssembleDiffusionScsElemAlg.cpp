@@ -137,9 +137,9 @@ void assemble_element_diffusion(
                        dndx);
 
       // Element matrix and residual at the current temperature (no source).
-      constexpr int n = Element::nodesPerElement;
-      double lhs[n * n] = {};
-      double rhs[n] = {};
+      constexpr int nodesPerElement = Element::nodesPerElement;
+      double lhs[nodesPerElement * nodesPerElement] = {};
+      double rhs[nodesPerElement] = {};
 
       for (int ip = 0; ip < Element::numScsIp; ++ip) {
 
@@ -149,13 +149,13 @@ void assemble_element_diffusion(
 
         // Conductivity at the ip.
         double kIp = 0.0;
-        for (int ic = 0; ic < n; ++ic) {
+        for (int ic = 0; ic < nodesPerElement; ++ic) {
           kIp += shapeFcn(ip, ic) * nodalConductivity[ic];
         }
 
         // Diffusive flux qDiff = -k dT/dx_j A_j and its derivatives.
         double qDiff = 0.0;
-        for (int ic = 0; ic < n; ++ic) {
+        for (int ic = 0; ic < nodesPerElement; ++ic) {
           double lhsfacDiff = 0.0;
           for (int j = 0; j < Element::spatialDim; ++j) {
             lhsfacDiff += -kIp * dndx(ip, ic, j) * areaVec(ip, j);
@@ -163,8 +163,8 @@ void assemble_element_diffusion(
           qDiff += lhsfacDiff * nodalTemperature[ic];
 
           // lhs; il then ir
-          lhs[il * n + ic] += lhsfacDiff;
-          lhs[ir * n + ic] -= lhsfacDiff;
+          lhs[il * nodesPerElement + ic] += lhsfacDiff;
+          lhs[ir * nodesPerElement + ic] -= lhsfacDiff;
         }
 
         // rhs; il then ir
@@ -173,7 +173,7 @@ void assemble_element_diffusion(
       }
 
       // Add the element contribution into the linear system.
-      linsys.sum_into(nodes, lhs, rhs);
+      linsys.template sum_into<nodesPerElement>(nodes, lhs, rhs);
     });
 }
 

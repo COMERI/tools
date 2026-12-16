@@ -33,6 +33,7 @@
 #include <stk_util/parallel/ParallelReduce.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -264,10 +265,21 @@ main(int argc, char** argv)
         }
       }
 
+      // Graph build on the host, timed against one device assembly.
+      const auto buildStart = std::chrono::steady_clock::now();
       driver.initialize_connectivity();
+      const auto buildEnd = std::chrono::steady_clock::now();
 
       // Assemble the residual at the initial temperature.
       driver.execute();
+      Kokkos::fence();
+      const auto assemblyEnd = std::chrono::steady_clock::now();
+
+      const double localTimes[2] = {
+        std::chrono::duration<double>(buildEnd - buildStart).count(),
+        std::chrono::duration<double>(assemblyEnd - buildEnd).count()};
+      double maxTimes[2] = {0.0, 0.0};
+      stk::all_reduce_max(comm, localTimes, maxTimes, 2);
 
       Teuchos::Array<double> initialResidualNorm(1);
       linsys.rhs()->norm2(initialResidualNorm());
@@ -386,6 +398,8 @@ main(int argc, char** argv)
         std::cout << "linear residual:   " << relativeResidual << "\n";
         std::cout << "initial |R|:       " << initialResidualNorm[0] << "\n";
         std::cout << "|R(T)| / |R0|:     " << residualReduction << "\n";
+        std::cout << "graph build (s):   " << maxTimes[0] << "\n";
+        std::cout << "assembly (s):      " << maxTimes[1] << "\n";
       }
 
       if (!converged || maxError > errorTolerance || relativeResidual > 1.0e-8

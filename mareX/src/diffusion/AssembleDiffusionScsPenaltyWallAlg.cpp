@@ -244,7 +244,7 @@ void assemble_face_flux(
       }
 
       // Add the face contribution into the linear system.
-      linsys.sum_into(nodes, lhs, rhs);
+      linsys.template sum_into<nodesPerElement>(nodes, lhs, rhs);
     });
 }
 

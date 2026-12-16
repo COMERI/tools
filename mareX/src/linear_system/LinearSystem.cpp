@@ -22,6 +22,10 @@
 #include <stk_mesh/base/NgpMesh.hpp>
 #include <stk_mesh/base/MetaData.hpp>
 
+#include <stk_util/parallel/CommSparse.hpp>
+
+#include <Kokkos_DualView.hpp>
+
 #include <algorithm>
 #include <stdexcept>
 
@@ -146,17 +150,82 @@ LinearSystem::finalize()
   importer_ =
     Teuchos::rcp(new ImportType(ownedMap_, ownedPlusSharedMap_));
 
-  // Graph capacity per row: the longest row.
-  std::size_t maxEntriesPerRow = 0;
-  for (const auto& row : connections_) {
-    maxEntriesPerRow = std::max(maxEntriesPerRow, row.size());
+  // Exact graph capacity per row. A shared row holds its own columns. An owned
+  // row also receives, in endAssembly(), the columns of its shared copies on
+  // other processors, so those copies send their column ids to the owner.
+  // Sparse exchange: each rank sends only to the ranks it has data for.
+  stk::CommSparse commSparse(bulk_.parallel());
+
+  // Calls the lambda twice (size the buffers, then fill them), then sends.
+  stk::pack_and_communicate(commSparse, [&]() {
+    // Shared rows only; their owner is on another rank.
+    for (std::size_t row = numOwned_; row < nodes_.size(); ++row) {
+      stk::CommBuffer& buffer =
+        commSparse.send_buffer(bulk_.parallel_owner_rank(nodes_[row]));
+      // Message per row: global id, column count, column global ids.
+      buffer.pack<GO>(globalIds_[row]);
+      buffer.pack<std::size_t>(connections_[row].size());
+      for (const GO column : connections_[row]) {
+        buffer.pack<GO>(column);
+      }
+    }
+  });
+
+  // Columns of owned rows that only other processors add.
+  std::unordered_map<LO, std::set<GO>> remoteColumns;
+
+  // Unpack each rank's messages in the order they were packed.
+  for (int proc = 0; proc < commSparse.parallel_size(); ++proc) {
+    stk::CommBuffer& buffer = commSparse.recv_buffer(proc);
+    while (buffer.remaining()) {
+      GO globalId = 0;
+      std::size_t numColumns = 0;
+      buffer.unpack<GO>(globalId);
+      buffer.unpack<std::size_t>(numColumns);
+
+      // The sender's shared row is an owned row here.
+      const auto it = rowOfGlobalId_.find(globalId);
+      if (it == rowOfGlobalId_.end()) {
+        throw std::runtime_error(
+          "LinearSystem::finalize: shared row has no owned row");
+      }
+
+      // Keep only columns this row does not already have; the set removes
+      // columns sent by more than one rank.
+      for (std::size_t c = 0; c < numColumns; ++c) {
+        GO column = 0;
+        buffer.unpack<GO>(column);
+        if (connections_[it->second].count(column) == 0) {
+          remoteColumns[it->second].insert(column);
+        }
+      }
+    }
   }
 
+  // One length per owned+shared row, filled on the host.
+  Kokkos::DualView<std::size_t*, GraphType::device_type>
+    rowLengths("rowLengths", nodes_.size());
+
+  auto rowLengthsHost = rowLengths.view_host();
+
+  // Local columns plus remote columns (owned boundary rows only).
+  for (std::size_t row = 0; row < nodes_.size(); ++row) {
+    const auto it = remoteColumns.find(static_cast<LO>(row));
+    rowLengthsHost(row) =
+      connections_[row].size()
+      + (it == remoteColumns.end() ? 0 : it->second.size());
+  }
+
+  // Written on the host; copy to the device for Tpetra.
+  rowLengths.modify_host();
+  rowLengths.sync_device();
+
+  // Each row allocated to its exact length.
   graph_ =
     Teuchos::rcp(new GraphType(
       ownedMap_,
       ownedPlusSharedMap_,
-      maxEntriesPerRow,
+      rowLengths,
       importer_));
 
   // Shared rows are inserted locally; endAssembly() exports them to their

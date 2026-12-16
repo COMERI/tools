@@ -43,6 +43,10 @@
 //
 // The node-to-row mapping lives in a two-component integer nodal field: the
 // row local id and the column local id of the node on this processor.
+//
+// Construction (register_nodes() through finalize()) runs on the host, once
+// per connectivity; Tpetra's FECrsGraph is filled only from the host. Every
+// assembly and solve afterwards runs on the device.
 
 namespace mare{
 
@@ -128,22 +132,23 @@ public:
     RhsView rhs;         // owned+shared rows, one column
     IdData ids;          // row and column local id of each node
 
-    // lhs is the row-major block for the given nodes, rhsValues its right-hand
-    // side. Entries may be added from many threads at once.
-    template <typename Nodes>
+    // lhs is the row-major block for the numNodes given nodes, rhsValues its
+    // right-hand side. Entries may be added from many threads at once.
+    template <int numNodes, typename Nodes>
     KOKKOS_FUNCTION
     void sum_into(
       const Nodes& nodes,
       const double* lhs,
       const double* rhsValues) const
     {
-      // Largest element block (Hex8); numNodes is not checked against it.
-      constexpr int maxNodes = 8;
+#ifndef NDEBUG
+      if (static_cast<int>(nodes.size()) != numNodes) {
+        Kokkos::abort("LinearSystem::sum_into: wrong number of nodes");
+      }
+#endif
 
-      const int numNodes = static_cast<int>(nodes.size());
-
-      LO rowLid[maxNodes];
-      LO colLid[maxNodes];
+      LO rowLid[numNodes];
+      LO colLid[numNodes];
 
       // Node to row and column local ids.
       for (int i = 0; i < numNodes; ++i) {

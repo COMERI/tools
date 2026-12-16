@@ -34,9 +34,15 @@ The premise is \emph{device residency}.  Fields are written on the
 device; data the host must produce (coordinates, the node-to-row ids) is
 synced to the device explicitly, once, right after it is written (Section~\ref{sec:sync}).  Assembly, the solve, the copy
 of the solution back to the mesh and the field update then all run on the
-device.  Only output returns to the host.  The host does only the
-set-up work that happens once: choosing rows, collecting the matrix graph
-and building the Tpetra objects.
+device.  Only output returns to the host.
+
+\textbf{The one exception is construction.}  Choosing rows, collecting
+the matrix graph, sizing it and building the Tpetra objects run on the
+host, once per connectivity.  This is deliberate: Tpetra's
+\texttt{FECrsGraph} can only be filled from the host, and the cost is
+paid once while every assembly and solve afterwards runs on the device.
+Section~\ref{sec:hostbuild} gives the reasons, the measured cost and the
+way to move it to the device if it ever matters.
 
 The layer has four parts:
 \begin{enumerate}
@@ -199,10 +205,37 @@ Before \texttt{finalize()}, each algorithm's
 \texttt{initialize\_connectivity()} declares the entries it will write, one
 \texttt{add\_connection(rowNode, columnNode)} call per entry.  The \texttt{LinearSystem} keeps a
 set of column global ids per row, so repeated declarations are removed.
-\texttt{finalize()} builds the maps, sizes the graph by the largest row,
-inserts the global indices and fills the graph, then builds the matrix,
-right-hand side and the local-id field.  No connection can be added
-afterwards.
+\texttt{finalize()} builds the maps, sizes each row of the graph exactly
+(below), inserts the global indices and fills the graph, then builds the
+matrix, right-hand side and the local-id field.  No connection can be
+added afterwards.
+
+\subsection{Exact row lengths}
+
+\texttt{FECrsGraph} allocates each row once, so every row must be given
+its final length.  A shared row holds only its local columns.  An owned
+row on a processor boundary holds more: in \texttt{endAssembly} the
+shared copies on other ranks are exported (ADD) into it, in the same
+storage, since the owned graph is the leading part of the owned+shared
+graph.  Its length is the size of the \emph{union} of its own columns and
+those of every shared copy.  \texttt{finalize()} therefore
+\begin{enumerate}
+\item sends the column global ids of each shared row to the row's owner
+(\texttt{stk::CommSparse});
+\item on the owner, keeps the received columns that are not already in
+the row;
+\item passes the lengths (local columns plus the kept remote columns) to
+\texttt{FECrsGraph} as a \texttt{Kokkos::DualView} of one length per
+owned+shared row.
+\end{enumerate}
+Counts are not summed across ranks: two ranks that share an element both
+send the same columns, and only the union is correct.  A single maximum
+length for every row would also work, but it pads every row to the
+longest one (32 against a mean of 12 on the Tet4 test mesh), worse for
+Tet10 and Hex27 where corner and mid-edge nodes have very different
+stencils, and it is paid again at every rebuild when the connectivity
+changes.  Mare-Nalu computes the same exact lengths
+(\texttt{compute\_graph\_row\_lengths}).
 
 \subsection{Life cycle}
 
@@ -220,10 +253,10 @@ copy_tpetra_to_stk(x, field);      // device
 
 \subsection{Where it runs}
 
-The host does the one-time set-up: \texttt{register\_nodes},
-\texttt{add\_connection} and \texttt{finalize} (rows, graph, Tpetra
-objects), and the local-id field is filled there once and synced to the
-device.  Every assembly and solve then runs on the device:
+The host does the set-up, once per connectivity: \texttt{register\_nodes},
+\texttt{add\_connection} and \texttt{finalize} (rows, exact row lengths,
+graph, Tpetra objects), and the local-id field is filled there and synced
+to the device.  Every assembly and solve then runs on the device:
 
 \begin{center}
 \begin{tabular}{ll}
@@ -257,15 +290,46 @@ Tpetra's design but has not been observed: the Serial build cannot show
 a hidden host copy.  A CUDA/HIP build with Tpetra debug checks or a
 profiler is needed to confirm it.
 
+\subsection{Construction on the host}\label{sec:hostbuild}
+
+Graph construction is the one part of the linear system that does not
+run on the device, by choice.
+\begin{itemize}
+\item \emph{Tpetra.}  \texttt{FECrsGraph} takes maps and row lengths in
+its constructors and columns only through \texttt{insertGlobalIndices} or
+\texttt{insertLocalIndices}, which are host calls.  No constructor takes
+device arrays.
+\item \emph{Cost.}  Construction is $O(\text{nonzeros})$ host work once
+per connectivity; assembly and solve repeat every nonlinear iteration and
+time step.  On the heat-conduction test (Serial build) the graph build
+takes about a quarter of the time of the first assembly
+(\emph{Heat Conduction}, Verification).
+\item \emph{GPU readiness.}  Correctness on a GPU does not require a
+device build: Tpetra copies the finished graph to the device once, and
+nothing returns to the host afterwards.
+\item \emph{Changing connectivity.}  Sliding interfaces, overset and
+adaptivity rebuild the system (as \texttt{reinitialize\_linear\_system}
+in Mare-Nalu), so the host cost returns at each change.  The test timer
+is there to measure whether it matters.
+\end{itemize}
+If it does, only the inside of \texttt{finalize()} changes: device
+kernels count, scan and fill each row's columns (sort and unique give the
+exact lengths), and a plain \texttt{CrsGraph} is built from device row
+offsets and column indices, with the owned/shared export handled
+explicitly as in Mare-Nalu.  The algorithms and kernels are unaffected.
+
 \subsection{Device assembly}
 
 \texttt{device\_handle()} returns a small struct, copied into the kernel,
 holding the device local matrix, the device right-hand-side view and the
 device local-id data.  Its one operation,
 \begin{lstlisting}
-sum_into(nodes, lhs, rhs)          // lhs row-major, nodes.size() squared
+sum_into<nodesPerElement>(nodes, lhs, rhs)  // lhs row-major, square
 \end{lstlisting}
-reads the row and column local ids of the nodes, adds each row of
+takes the node count as a template argument (the caller's
+\texttt{Element::nodesPerElement}), so its local-id scratch arrays are
+sized at compile time for any element, Tet4 through Hex27; debug builds
+abort if \texttt{nodes.size()} differs.  It reads the row and column local ids of the nodes, adds each row of
 \texttt{lhs} with
 \begin{lstlisting}
 sumIntoValues(row, cols, n, vals, isSorted=false, atomic=true)
@@ -443,6 +507,9 @@ algorithm per key holding a list of kernels (mass, diffusion, advection)
 that share the gather and a single \texttt{sum\_into}.  That pattern is
 the intended next step for mareX; a separate \texttt{AlgorithmType} per
 term is the simpler alternative.
+\item \textbf{Graph construction on the device.}  Only if the timer shows
+the host build matters with changing connectivity
+(Section~\ref{sec:hostbuild}).
 \item \textbf{Ghost nodes.}  $T \mathrel{+}= \delta T$ updates row nodes
 only; aura nodes need a ghost update before algorithms that read them.
 \item \textbf{Element coverage.}  Hex8 and Wedge6 element classes (with
