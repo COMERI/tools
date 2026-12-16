@@ -14,6 +14,8 @@
 
 #include <stk_io/StkMeshIoBroker.hpp>
 
+#include <Ioss_Property.h>
+
 #include <stk_mesh/base/BulkData.hpp>
 #include <stk_mesh/base/Field.hpp>
 #include <stk_mesh/base/MetaData.hpp>
@@ -52,8 +54,11 @@ main(int argc, char** argv)
 
     // type(s) of algorithm(s)
     const mare::AlgorithmType intAlgType = mare::INTERIOR;
-    
+
     stk::io::StkMeshIoBroker io(comm);
+
+    // Decompose the serial mesh when run on more than one rank.
+    io.property_add(Ioss::Property("DECOMPOSITION_METHOD", "RCB"));
 
     io.add_mesh_database(
       meshFile,
@@ -77,7 +82,7 @@ main(int argc, char** argv)
       result = 1;
     }
     else {
- 
+
       // Declare the nodal dual-volume field; place it on the mesh
       stk::mesh::Field<double>& dualNodalVolume =
         metaData.declare_field<double>(
@@ -96,7 +101,7 @@ main(int argc, char** argv)
       stk::mesh::put_field_on_entire_mesh(
         temperature);
 
-      // Declare the nodal temperature-gradient field.    
+      // Declare the nodal temperature-gradient field.
       stk::mesh::Field<double>& gradTemperature =
         metaData.declare_field<double>(
           stk::topology::NODE_RANK,
@@ -105,15 +110,19 @@ main(int argc, char** argv)
       stk::mesh::put_field_on_entire_mesh(
         gradTemperature,
         metaData.spatial_dimension());
-      
+
       // Populate the mesh.
       io.populate_bulk_data();
-      
+
       stk::mesh::BulkData& bulk = io.bulk_data();
+
+      // Coordinates are written on the host by the mesh reader; explicit sync to
+      // the device (data<>() would also copy them on first device access).
+      coordinates->sync_to_device();
 
       // extract ngpMesh
       stk::mesh::NgpMesh& ngpMesh = stk::mesh::get_updated_ngp_mesh(bulk);
-      
+
       // extract nDim
       const unsigned nDim = metaData.spatial_dimension();
 
@@ -125,7 +134,7 @@ main(int argc, char** argv)
       auto temperatureData =
         temperature.data<stk::mesh::OverwriteAll,
                          stk::ngp::DeviceSpace>();
- 
+
       // Define the linear temperature field:
       //   T(x,y,z) = T0 + ax*x + ay*y + az*z
       //
@@ -134,12 +143,12 @@ main(int argc, char** argv)
       //
       const double T0 = 100.0;
       const double ax[3] = {2.0, 3.0, 4.0};
-      
+
       // Set temperature at the nodes.
       stk::mesh::Selector nodeSelector =
         metaData.universal_part()
         & stk::mesh::selectField(temperature);
-      
+
       // Initialize temperature using the NGP device-side interface.
       stk::mesh::for_each_entity_run(ngpMesh,
                                      stk::topology::NODE_RANK,
@@ -148,15 +157,15 @@ main(int argc, char** argv)
       {
         auto coords = coordinatesData.entity_values(node);
         auto temp = temperatureData.entity_values(node);
-        
+
         double sum = T0;
         for (unsigned int dim = 0; dim < nDim; ++dim) {
           sum += ax[dim] * coords(stk::mesh::ComponentIdx(dim));
         }
-        
+
         temp(0_comp) = sum;
       });
-      
+
       // Select Tet4 elements.
       stk::mesh::Part& tet4Part =
         metaData.get_topology_root_part(
@@ -166,13 +175,13 @@ main(int argc, char** argv)
       mare::ComputeNodalVolumeDriver dnvDriver(
         bulk,
         dualNodalVolume);
-      
+
       dnvDriver.add_algorithm<mare::ComputeNodalVolumeScvElemAlg>(
         intAlgType,
         &tet4Part,
         *coordinates,
         dualNodalVolume);
-      
+
       dnvDriver.execute();
 
       // Calculate the nodal gradient.
@@ -199,7 +208,7 @@ main(int argc, char** argv)
       // operation and does not benefit materially from
       // device-side execution.
       //=============================================
-      
+
       stk::mesh::Selector checkSelector =
         metaData.locally_owned_part()
         & stk::mesh::selectField(temperature);
@@ -213,35 +222,35 @@ main(int argc, char** argv)
                              stk::ngp::HostSpace>();
 
       double l_error = 0.0;
-      
+
       for (stk::mesh::Bucket* bucket : checkBuckets) {
-          
+
         for (size_t i = 0; i < bucket->size(); ++i) {
-          
+
           stk::mesh::Entity node = (*bucket)[i];
-          
+
           auto grad = gradTemperatureData.entity_values(node);
-          
+
           double error = 0.0;
           for (unsigned int dim = 0; dim < nDim; ++dim) {
             error = std::max(error,
                              std::abs(grad(stk::mesh::ComponentIdx(dim)) - ax[dim]));
           }
-          
+
           l_error = std::max(l_error, error);
         }
       }
-      
+
       // Reduce the error across MPI ranks.
       double g_error = 0.0;
       stk::all_reduce_max(comm,
                           &l_error,
                           &g_error,
                           1);
-      
+
       // Compare against the analytical reference.
       const double tolerance = 1.0e-10;
-      
+
       const bool passed = g_error <= tolerance;
 
       if (myRank == 0) {

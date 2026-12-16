@@ -188,7 +188,7 @@ LinearSystem::finalize()
 
   {
     // Host write, once; synced to the device below.
-    auto idData = localIds_.data<stk::mesh::ReadWrite>();
+    auto idData = localIds_.data<stk::mesh::ReadWrite, stk::ngp::HostSpace>();
 
     for (std::size_t row = 0; row < nodes_.size(); ++row) {
       auto id = idData.entity_values(nodes_[row]);
@@ -200,6 +200,8 @@ LinearSystem::finalize()
 
   matrix_->endAssembly();
 
+  // Local ids are written on the host; explicit sync to the device
+  // (the device data<>() in device_handle() would also copy them).
   localIds_.sync_to_device();
 
   finalized_ = true;

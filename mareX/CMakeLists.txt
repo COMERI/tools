@@ -104,7 +104,7 @@ function(add_cvfem_unit_test test_name)
         PRIVATE
         MARE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
-    
+
     target_link_libraries(${test_name}
         PRIVATE
             ${MARE_LIBRARIES}
@@ -172,3 +172,12 @@ add_test(
     NAME cvfem_heat_conduction_solve
     COMMAND cvfem_heat_conduction_solve_unit_test
 )
+
+# The same test on two ranks.
+add_test(
+    NAME cvfem_heat_conduction_solve_np2
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+            $<TARGET_FILE:cvfem_heat_conduction_solve_unit_test>
+)
+
+set_tests_properties(cvfem_heat_conduction_solve_np2 PROPERTIES PROCESSORS 2)

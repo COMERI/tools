@@ -282,4 +282,4 @@ ComputeNodalGradScalarScsBoundaryAlg::execute_face<
   cvfem::Tri3SCSElement>(
     const stk::mesh::Selector& selector);
 
-} // namespace mare  
+} // namespace mare

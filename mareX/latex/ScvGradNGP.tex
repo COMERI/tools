@@ -133,17 +133,89 @@ auto scalarQData     = scalarQ_.data<stk::mesh::ReadOnly,      DeviceSpace>();
 auto gradData        = gradScalarQ_.data<stk::mesh::ReadWrite, DeviceSpace>();
 \end{lstlisting}
 
-\texttt{ReadOnly} syncs the data to the requested space if the other
-space is marked modified, and marks nothing; \texttt{ReadWrite} syncs
-and marks the requested space modified.  The design premise is
-\emph{device residency}: data reaches the device once (by these calls or
-by explicit syncs at setup), every algorithm then runs on the device, and
-only output returns to the host.  In steady operation the sync inside
-\texttt{data<>()} is therefore a check of the modified flag.
+\subsection*{Synchronization pattern}
+
+\paragraph{Access tags.}
+Fields are accessed through STK's \texttt{data<Tag, Space>()}; the tag
+states the intent and STK acts on it:
+\begin{itemize}
+\item \texttt{ReadOnly}: copy from the other space if that space is marked
+modified; mark nothing;
+\item \texttt{ReadWrite}: copy if needed, then mark the requested space
+modified;
+\item \texttt{OverwriteAll}: no copy; mark the requested space modified.
+\end{itemize}
+\texttt{sync\_to\_device()} and \texttt{sync\_to\_host()} copy only when the
+other space is marked modified; a host \texttt{ReadWrite} marks the host
+modified and is therefore what makes a later device copy necessary.
+
+\paragraph{Rules.}
+The design premise is \emph{device residency}: every algorithm runs on the
+device and only checks and output return to the host.  mareX follows four
+rules.
+\begin{enumerate}
+\item \emph{Fields are written on the device}, with
+\texttt{data<OverwriteAll|ReadWrite, DeviceSpace>()},
+\texttt{field\_fill<DeviceSpace>}, NGP field BLAS or
+\texttt{parallel\_sum<DeviceSpace>}.  Fields receive no initial value in
+\texttt{put\_field\_on\_mesh}, which is a host write at populate; they are
+filled on the device after populate.
+\item \emph{Data the host must produce gets an explicit
+\texttt{sync\_to\_device()} immediately after the host write.}  There are
+two such cases: the coordinates, written by the mesh reader and synced
+after \texttt{populate\_bulk\_data()}, and the linear system's node-to-row
+ids, written on the host in \texttt{LinearSystem::finalize()}.
+\item \emph{Device-written data gets an explicit \texttt{sync\_to\_host()}
+before any host read}, such as an error check or Exodus output.  Host loops
+are allowed only after that final sync (test diagnostics, output), never
+between device steps; checks inside the solution path, such as residual
+norms, are device reductions.
+\item \emph{All access goes through \texttt{data<Tag, Space>()}, with the
+space named and the tag matching the use}: \texttt{ReadOnly} to read,
+\texttt{ReadWrite} to accumulate or to write some values,
+\texttt{OverwriteAll} to set every value.
+\end{enumerate}
+
+\paragraph{Comment convention.}
+Every explicit sync states where the data was written and that STK would
+also have copied it, naming the access that would have done so:
+\begin{lstlisting}
+// Coordinates are written on the host by the mesh reader; explicit sync to
+// the device (data<>() would also copy them on first device access).
+coordinates->sync_to_device();
+\end{lstlisting}
+
+\paragraph{Rationale.}
+\begin{itemize}
+\item \emph{Correctness comes from STK.}  Rule~4 keeps STK's automatic
+synchronization: a \texttt{ReadOnly} or \texttt{ReadWrite} access copies
+the data if the other space is newer.  A missing explicit sync therefore
+never gives a wrong answer; the explicit syncs are not required for
+correctness.
+\item \emph{The explicit syncs keep the developer deliberate.}  They make
+every developer ask where a field was last written and where it is needed,
+rather than relying on STK to cover the answer.  That habit is what
+matters where STK does not synchronize: the \texttt{Unsynchronized} tags,
+data handed to other libraries (Tpetra), and transfers placed deliberately
+for performance.
+\item \emph{They document the transfers.}  Each one marks the point at
+which host-produced data crosses to the device, so a reader sees where
+transfers happen and what they cost without working out which
+\texttt{data<>()} call would copy first.
+\item \emph{They cost nothing when redundant.}  \texttt{sync\_to\_device()}
+copies only if the host is marked modified, so an explicit sync never adds
+a transfer that the access would not have made.
+\item \emph{Rule~1 keeps rule~2 rare.}  Because almost every field is
+written on the device, only two places need an explicit sync.
+\item \emph{Placement matters.}  A sync placed before
+\texttt{populate\_bulk\_data()} copies nothing, and STK's automatic copy
+hides the mistake; the sync of host-produced data belongs immediately
+after the host write.
+\end{itemize}
 
 A field's host and device data objects must not be alive at the same
 time.  Each is acquired immediately before use and goes out of scope
-when the launch is complete; STK debug builds trap violations.
+when the launch is complete.
 
 \section{Bucket-Based Kokkos Execution}
 

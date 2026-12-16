@@ -52,7 +52,7 @@ void compute_element_gradient(
 
   const std::size_t scvVolumeBytes =
     Element::scv_volume_scratch_size();
-  
+
   double* ptr =
     static_cast<double*>(
       team.thread_scratch(0).get_shmem(
@@ -73,7 +73,7 @@ void compute_element_gradient(
     Element::numScvIp,
     Element::nodesPerElement,
     Element::spatialDim);
-  
+
   ptr += dndxBytes / sizeof(double);
 
   typename Element::ScvVolumeView scvVolume(
@@ -83,7 +83,7 @@ void compute_element_gradient(
   Kokkos::parallel_for(
     Kokkos::TeamThreadRange(team, 0_entity, numElements),
     [&](const stk::mesh::EntityIdx elem)
-    {    
+    {
       // Get the element's connected nodes.
       stk::mesh::NgpMesh::ConnectedNodes nodes =
         ngpMesh
@@ -101,7 +101,7 @@ void compute_element_gradient(
         Element::nodesPerElement];
 
       for (int node = 0; node < Element::nodesPerElement; ++node) {
-        
+
         auto coord =
           coordinatesData.entity_values(nodes[node]);
 
@@ -109,7 +109,7 @@ void compute_element_gradient(
           coordinates(node, dim) =
             coord(stk::mesh::ComponentIdx(dim));
         }
-        
+
         auto dnv =
           dualNodalVolumeData.entity_values(nodes[node]);
         invDualNodalVolume[node] = 1.0 / dnv(0_comp);
@@ -134,7 +134,7 @@ void compute_element_gradient(
 
         const int node = Element::ip_node(ip);
         const double weight = scvVolume(ip) * invDualNodalVolume[node];
-        
+
         for (int dim = 0; dim < Element::spatialDim; ++dim) {
           double gradient = 0.0;
           for (int j = 0; j < Element::nodesPerElement; ++j) {
@@ -142,7 +142,7 @@ void compute_element_gradient(
               scalarQ[j] *
               dndx(ip, j, dim);
           }
-          
+
           localGradient[node][dim] += gradient * weight;
         }
       }
@@ -184,7 +184,7 @@ void
 ComputeNodalGradScalarScvElemAlg::execute()
 {
   stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-  
+
   // Select locally owned elements belonging to all parts
   // associated with this algorithm.
   stk::mesh::Selector s_locally_owned_union =
@@ -222,7 +222,7 @@ ComputeNodalGradScalarScvElemAlg::execute_element(
     scalarQ_.data<
       stk::mesh::ReadOnly,
       DeviceSpace>();
-  
+
   auto dualNodalVolumeData =
     dualNodalVolume_.data<
       stk::mesh::ReadOnly,
@@ -281,4 +281,4 @@ ComputeNodalGradScalarScvElemAlg::execute_element<
   cvfem::Tet4SCVElement>(
     const stk::mesh::Selector& selector);
 
-} // namespace mare 
+} // namespace mare
