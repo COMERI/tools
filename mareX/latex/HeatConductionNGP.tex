@@ -151,7 +151,8 @@ for ic: lhsfacDiff = -kIp * dndx(ip,ic,j) A(ip,j)
 rhs[il] -= qDiff;  rhs[ir] += qDiff
 \end{lstlisting}
 $\text{qDiff} = -k\nabla T\cdot\mathbf{A}$ is the flux leaving $L$ and
-entering $R$.  The element block is \texttt{sum\_into} the system.  The
+entering $R$.  The element block is added to the system with
+\texttt{sum\_into<nodesPerElement>}.  The
 conductivity is a nodal field interpolated to each integration point.
 
 \section{Wall temperature: \texttt{AssembleDiffusionScsPenaltyWallAlg}}
@@ -266,9 +267,22 @@ $\max|T - T_{\mathrm{exact}}|$ & $1.38\times10^{-9}$ & $1.38\times10^{-9}$ \\
 linear relative residual & $9.64\times10^{-13}$ & $9.64\times10^{-13}$ \\
 $|R_0|$ & $2711.2$ & $2711.2$ \\
 $|R(T)|/|R_0|$ after update & $9.64\times10^{-13}$ & $9.64\times10^{-13}$ \\
+graph build on the host (s) & $0.037$ & $0.020$ \\
+first assembly (s) & $0.14$ & $0.075$ \\
 \bottomrule
 \end{tabular}
 \end{center}
+
+The test times the graph build and the first assembly, the maximum over
+ranks, on the Kokkos Serial build.  The graph build is the driver's
+\texttt{initialize\_connectivity}, which ends in
+\texttt{LinearSystem::finalize}.  The graph is built on the
+host once (\emph{Linear System}, Construction on the host); it costs about
+a quarter of one assembly, and every assembly and solve after it runs on
+the device.  The first assembly includes one-time device set-up, so later
+assemblies are cheaper and the ratio is a lower bound.  The graph has
+exact row lengths: 32312 nonzeros on one rank, split 18030 and 14282
+over two, each owned row allocated to its final size.
 
 The test writes \texttt{heat\_conduction\_solve.exo} for inspection.
 
