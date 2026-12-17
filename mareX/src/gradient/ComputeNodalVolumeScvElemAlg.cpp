@@ -125,42 +125,28 @@ ComputeNodalVolumeScvElemAlg(
   stk::mesh::Part* part,
   stk::mesh::Field<double>& coordinates,
   stk::mesh::Field<double>& dualNodalVolume)
-  : bulk_(bulk),
+  : TopologyDispatch(bulk, part),
     coordinates_(coordinates),
     dualNodalVolume_(dualNodalVolume)
 {
-  partVec_.push_back(part);
+  // nothing to do
 }
 
 
 void
 ComputeNodalVolumeScvElemAlg::execute()
 {
-  stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-
-  // Select locally owned elements belonging to all parts
-  // associated with this algorithm.
-  stk::mesh::Selector s_locally_owned_union =
-    metaData.locally_owned_part()
-    & stk::mesh::selectUnion(partVec_);
-
-  // Tet4 elements (add more topos if needed)
-  stk::mesh::Selector s_tet4 =
-    s_locally_owned_union
-    & metaData.get_topology_root_part(
-        stk::topology::TETRAHEDRON_4);
-
-  execute_element<cvfem::Tet4SCVElement>(s_tet4);
-
-  // Computed field current in device memory; synchronize to host only for I/O.
+  dispatch_element();
 }
 
 
-template <typename Element>
+template <typename Traits>
 void
 ComputeNodalVolumeScvElemAlg::execute_element(
   const stk::mesh::Selector& selector)
 {
+  using Element = typename Traits::Scv;
+
   // Update the NGP mesh.
   stk::mesh::NgpMesh& ngpMesh =
     stk::mesh::get_updated_ngp_mesh(bulk_);
@@ -214,11 +200,5 @@ ComputeNodalVolumeScvElemAlg::execute_element(
         bucketId);
     });
 }
-
-// Explicit template instantiations.
-template void
-ComputeNodalVolumeScvElemAlg::execute_element<
-  cvfem::Tet4SCVElement>(
-    const stk::mesh::Selector& selector);
 
 } // namespace mare

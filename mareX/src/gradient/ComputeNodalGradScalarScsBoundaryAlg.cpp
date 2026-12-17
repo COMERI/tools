@@ -169,46 +169,31 @@ ComputeNodalGradScalarScsBoundaryAlg(
   stk::mesh::Field<double>& dualNodalVolume,
   stk::mesh::Field<double>& scalarQ,
   stk::mesh::Field<double>& gradScalarQ)
-  : bulk_(bulk),
+  : TopologyDispatch(bulk, part),
     coordinates_(coordinates),
     dualNodalVolume_(dualNodalVolume),
     scalarQ_(scalarQ),
     gradScalarQ_(gradScalarQ)
 {
-  partVec_.push_back(part);
+  // nothing to do
 }
 
 void
 ComputeNodalGradScalarScsBoundaryAlg::execute()
 {
-  stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-
-  // Select locally owned faces belonging to all parts
-  // associated with this algorithm.
-  stk::mesh::Selector s_locally_owned_union =
-    metaData.locally_owned_part()
-    & stk::mesh::selectUnion(partVec_);
-
   // gradScalarQ is neither zeroed nor summed here; the owning driver does
   // both. This algorithm only adds the boundary-face contribution.
-
-  // Tri3 faces (add more topos if needed)
-  stk::mesh::Selector s_tri3 =
-    s_locally_owned_union
-    & metaData.get_topology_root_part(
-        stk::topology::TRI_3);
-
-  execute_face<cvfem::Tri3SCSElement>(s_tri3);
-
-  // Computed field current in device memory; synchronize to host only for I/O.
+  dispatch_face();
 }
 
 
-template <typename Element>
+template <typename Traits>
 void
 ComputeNodalGradScalarScsBoundaryAlg::execute_face(
   const stk::mesh::Selector& selector)
 {
+  using Element = typename Traits::Scs;
+
   // Update the NGP mesh.
   stk::mesh::NgpMesh& ngpMesh =
     stk::mesh::get_updated_ngp_mesh(bulk_);
@@ -275,11 +260,5 @@ ComputeNodalGradScalarScsBoundaryAlg::execute_face(
         bucketId);
     });
 }
-
-// Explicit template instantiations.
-template void
-ComputeNodalGradScalarScsBoundaryAlg::execute_face<
-  cvfem::Tri3SCSElement>(
-    const stk::mesh::Selector& selector);
 
 } // namespace mare

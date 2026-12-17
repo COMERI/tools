@@ -8,8 +8,7 @@
 #ifndef COMPUTE_NODAL_GRAD_SCALAR_SCS_ELEM_ALG_H
 #define COMPUTE_NODAL_GRAD_SCALAR_SCS_ELEM_ALG_H
 
-#include "algorithm/Algorithm.h"
-#include "element/CVFEMElementTraits.h"
+#include "algorithm/TopologyDispatch.h"
 
 #include <stk_mesh/base/BulkData.hpp>
 #include <stk_mesh/base/Field.hpp>
@@ -20,7 +19,8 @@
 
 namespace mare{
 
-class ComputeNodalGradScalarScsElemAlg : public Algorithm
+class ComputeNodalGradScalarScsElemAlg
+  : public TopologyDispatch<ComputeNodalGradScalarScsElemAlg>
 {
 public:
 
@@ -37,13 +37,11 @@ public:
   void execute() override;
 
   // Public because it launches a device lambda (nvcc requirement).
-  template <typename Element>
+  template <typename Traits>
   void execute_element(
     const stk::mesh::Selector& selector);
 
 private:
-
-  stk::mesh::BulkData& bulk_;
 
   // Field data is accessed and modified in the execution space used by this
   // algorithm (host execution space for CPU builds, device execution space for

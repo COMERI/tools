@@ -7,13 +7,10 @@
 
 #include "diffusion/AssembleDiffusionScsPenaltyWallAlg.h"
 
-#include "algorithm/AlgorithmKey.h"
-#include "element/CVFEMElementTraits.h"
 #include "linear_system/LinearSystem.h"
 
 #include <Kokkos_Core.hpp>
 
-#include <stdexcept>
 
 #include <stk_mesh/base/MetaData.hpp>
 #include <stk_mesh/base/Selector.hpp>
@@ -261,87 +258,37 @@ AssembleDiffusionScsPenaltyWallAlg(
   stk::mesh::Field<double>& wallTemperature,
   stk::mesh::Field<double>& conductivity,
   const double penaltyFactor)
-  : SolverAlgorithm(bulk, part, linsys),
+  : TopologyDispatch(bulk, part, linsys),
     coordinates_(coordinates),
     temperature_(temperature),
     wallTemperature_(wallTemperature),
     conductivity_(conductivity),
     penaltyFactor_(penaltyFactor)
 {
-  // The face:element pair of the parts.
-  const AlgorithmKey key =
-    make_algorithm_key(bulk.mesh_meta_data(), WALL, *part);
-
-  faceTopo_ = key.faceTopo;
-  elemTopo_ = key.elemTopo;
-
-  const bool supported =
-    faceTopo_ == stk::topology::TRI_3
-    && elemTopo_ == stk::topology::TET_4;
-
-  if (!supported) {
-    throw std::runtime_error(
-      "AssembleDiffusionScsPenaltyWallAlg: unsupported face:element pair "
-      + faceTopo_.name() + ":" + elemTopo_.name() + " on part " + part->name());
-  }
+  // nothing to do
 }
 
 void
 AssembleDiffusionScsPenaltyWallAlg::initialize_connectivity()
 {
-  stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-
-  // Same faces that execute() assembles.
-  stk::mesh::Selector s_locally_owned_union =
-    metaData.locally_owned_part()
-    & stk::mesh::selectUnion(partVec_);
-
-  // Every node of a face's element connects to every node of that element.
-  const stk::mesh::BucketVector& buckets =
-    bulk_.get_buckets(stk::topology::FACE_RANK, s_locally_owned_union);
-
-  for (const stk::mesh::Bucket* bucket : buckets) {
-    for (size_t i = 0; i < bucket->size(); ++i) {
-
-      const stk::mesh::Entity elem = bucket->begin_elements(i)[0];
-
-      const stk::mesh::Entity* nodes = bulk_.begin_nodes(elem);
-      const unsigned numNodes = bulk_.num_nodes(elem);
-
-      for (unsigned a = 0; a < numNodes; ++a) {
-        for (unsigned b = 0; b < numNodes; ++b) {
-          linsys_.add_connection(nodes[a], nodes[b]);
-        }
-      }
-    }
-  }
+  linsys_.build_face_elem_to_node_graph(partVec_);
 }
 
 void
 AssembleDiffusionScsPenaltyWallAlg::execute()
 {
-  stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-
-  // Select locally owned faces belonging to all parts
-  // associated with this algorithm.
-  stk::mesh::Selector s_locally_owned_union =
-    metaData.locally_owned_part()
-    & stk::mesh::selectUnion(partVec_);
-
-  // Dispatch on the face:element pair (checked on construction).
-  if (faceTopo_ == stk::topology::TRI_3
-      && elemTopo_ == stk::topology::TET_4) {
-    execute_face<cvfem::Tri3SCSElement, cvfem::Tet4SCSElement>(
-      s_locally_owned_union);
-  }
+  dispatch_face_element();
 }
 
 
-template <typename FaceElement, typename Element>
+template <typename FaceTraits, typename ElemTraits>
 void
-AssembleDiffusionScsPenaltyWallAlg::execute_face(
+AssembleDiffusionScsPenaltyWallAlg::execute_face_element(
   const stk::mesh::Selector& selector)
 {
+  using FaceElement = typename FaceTraits::Scs;
+  using Element = typename ElemTraits::Scs;
+
   // Update the NGP mesh.
   stk::mesh::NgpMesh& ngpMesh =
     stk::mesh::get_updated_ngp_mesh(bulk_);
@@ -415,12 +362,5 @@ AssembleDiffusionScsPenaltyWallAlg::execute_face(
         bucketId);
     });
 }
-
-// Explicit template instantiations.
-template void
-AssembleDiffusionScsPenaltyWallAlg::execute_face<
-  cvfem::Tri3SCSElement,
-  cvfem::Tet4SCSElement>(
-    const stk::mesh::Selector& selector);
 
 } // namespace mare
