@@ -35,7 +35,7 @@ dispatch (Sections~\ref{sec:sync} and~\ref{sec:dispatch}), the execution
 model and element classes (Sections~\ref{sec:exec}
 and~\ref{sec:elements}), the field algorithms and their driver
 (Sections~\ref{sec:fielddriver}--\ref{sec:scs}), the linear system
-(Section~\ref{sec:linsys}) and the first physics, steady heat conduction
+(Section~\ref{sec:linsys}) and the first physics, heat conduction
 (Section~\ref{sec:heat}).
 
 The premise is \emph{device residency}.  Fields are written on the
@@ -220,8 +220,15 @@ member function.
 builder of the \texttt{LinearSystem}, which takes only the parts:
 \begin{lstlisting}
 build_elem_to_node_graph(partVec_);
+build_face_to_node_graph(partVec_);
 build_face_elem_to_node_graph(partVec_);
 \end{lstlisting}
+Each matches one dispatch.  Face and face:element algorithms can be mixed
+in one driver, for example a wall temperature (face:element) on some
+surfaces and a specified flux or convection (face only) on others; they
+are different classes, so they are separate algorithms.  A specified flux
+writes no matrix entries of its own, while convection $h(T -
+T_{\mathrm{ref}})$ couples the nodes of the face.
 
 \paragraph{Extending.}  A new algorithm derives from
 \texttt{TopologyDispatch}, calls one \texttt{dispatch\_*()} and provides the
@@ -370,22 +377,21 @@ after the sum); \texttt{ComputeNodalGradScalarDriver} and
 
 \subsection{Algorithm registration}
 
-The driver holds
-\texttt{std::map<AlgorithmType, std::unique\_ptr<Algorithm>>} and one
-template:
+The driver holds a map from \{\texttt{AlgorithmType}, algorithm class\}
+to \texttt{std::unique\_ptr<Algorithm>} and one template:
 
 \begin{lstlisting}
 template <typename Alg, typename... Args>
 void add_algorithm(AlgorithmType type, stk::mesh::Part* part, Args&&... args);
 \end{lstlisting}
 
-The first call for a type constructs \texttt{Alg(bulk, part, args...)};
-later calls for that type only add the part to the existing algorithm's
-\texttt{partVec\_}, and their arguments are not used.  One algorithm
-object therefore serves every part of its type, and execution selects the
-union of its parts.  A later call with a different algorithm class on an existing key is not
-rejected: its part is added to the existing algorithm and the new term is
-never assembled.  \texttt{AlgorithmType} is currently
+The first call for a type and class constructs
+\texttt{Alg(bulk, part, args...)}; later calls for that type and class
+only add the part to the existing algorithm's \texttt{partVec\_}, and
+their arguments are not used.  One algorithm object therefore serves every
+part of its type, and execution selects the union of its parts.  A
+different class of the same type is a separate algorithm.
+\texttt{AlgorithmType} is currently
 \texttt{INTERIOR} or \texttt{WALL}.
 
 \subsection{Use in the application}
@@ -413,10 +419,11 @@ by a \texttt{ComputeNodalVolumeDriver} holding
 The linear-system counterpart, \texttt{SolverAlgDriver}
 (Section~\ref{sec:solverdriver}), uses the same construct-or-add-part
 pattern but keys its algorithms by \texttt{AlgorithmKey}
-$\{\text{type}, \text{face topology}, \text{element topology}\}$, so that
+$\{\text{type}, \text{face topology}, \text{element topology},
+\text{class}\}$, so that
 each algorithm handles exactly one face:element pair (Tri3:Tet4, and
 later Tri3:Wedge6 and Quad4:Wedge6).  The \texttt{AlgorithmDriver} is
-still keyed by type alone.  The boundary gradient needs only the face, so
+still keyed by type and class only.  The boundary gradient needs only the face, so
 a single face topology is all it requires at present, but in a
 mixed-topology mesh one \texttt{WALL} algorithm would receive Tri3 and
 Quad4 faces, which \texttt{dispatch\_face()} handles once Quad4 is in
@@ -721,9 +728,10 @@ The algorithm chooses the stencil, usually with one call to a graph
 builder of the \texttt{LinearSystem}, which owns the loops:
 \begin{lstlisting}
 build_elem_to_node_graph(parts);       // element nodes to element nodes
+build_face_to_node_graph(parts);       // face nodes to face nodes
 build_face_elem_to_node_graph(parts);  // a face's element nodes, same
 \end{lstlisting}
-Both take the nodes from the buckets, so they do not depend on topology.
+All take the nodes from the buckets, so they do not depend on topology.
 An algorithm needing another stencil (for example a reduced one) calls
 \texttt{add\_connection(rowNode, columnNode)} directly; edge and node
 builders can be added as Mare-Nalu has them.  The \texttt{LinearSystem} keeps a
@@ -825,7 +833,7 @@ device arrays.
 \item \emph{Cost.}  Construction is $O(\text{nonzeros})$ host work once
 per connectivity; assembly and solve repeat every nonlinear iteration and
 time step.  On the heat-conduction test (Serial build) the graph build
-takes about a quarter of the time of the first assembly
+takes about a third of the time of the first assembly
 (Section~\ref{sec:heatverify}).
 \item \emph{GPU readiness.}  Correctness on a GPU does not require a
 device build: Tpetra copies the finished graph to the device once, and
@@ -911,11 +919,17 @@ algorithm with a union of parts serves every part of its kind.
 \subsubsection{Keying}
 
 \begin{lstlisting}
-struct AlgorithmKey { AlgorithmType type; stk::topology faceTopo, elemTopo; };
+struct AlgorithmKey {
+  AlgorithmType type;
+  stk::topology faceTopo, elemTopo;
+  std::type_index algClass;          // typeid(Alg), set by add_algorithm
+};
 \end{lstlisting}
 
-\texttt{make\_algorithm\_key(meta, type, part)} forms the key from the
-part being registered:
+\texttt{make\_algorithm\_key(meta, type, part)} forms the topologies of
+the key from the part being registered, and \texttt{add\_algorithm<Alg>}
+adds the class, \texttt{std::type\_index(typeid(Alg))}, resolved at
+compile time and used only on the host:
 \begin{itemize}
 \item element block: $\{\text{type}, \text{none}, \text{block topology}\}$;
 \item sideblock: $\{\text{type}, \text{face topology}, \text{element
@@ -925,10 +939,25 @@ to share one topology;
 \item a surface superset with no single face topology throws: its
 sideblocks must be registered instead.
 \end{itemize}
-One algorithm exists per key.  An algorithm therefore always sees one
-face:element pair (Tri3:Tet4 today; Tri3:Wedge6 and Quad4:Wedge6 when
-wedges arrive), which is what Mare-Nalu achieves by naming its face:element
-algorithms \texttt{\ldots\_<faceTopo>\_<elemTopo>}.
+One algorithm exists per key, so its parts always share one face:element
+pair (Tri3:Tet4 today; Tri3:Wedge6 and Quad4:Wedge6 when wedges arrive),
+which is what Mare-Nalu achieves by naming its face:element algorithms
+\texttt{\ldots\_<faceTopo>\_<elemTopo>}.  The pair is part of the key for
+every surface algorithm, whether or not it uses the element: the driver
+forms the key from the part, before the algorithm chooses its dispatch.
+A face-only algorithm calls \texttt{dispatch\_face()} and sees only the
+face topology.
+
+\paragraph{Sidesets on hybrid meshes.}  A sideset may hold faces of
+elements with different topologies.  On reading, Ioss splits it by default
+into sideblocks, each with one face and one element topology; the
+application loops over \texttt{subsets()} and registers each sideblock.
+(With the Ioss property \texttt{SURFACE\_SPLIT\_TYPE} set to
+\texttt{NO\_SPLIT} there are no sideblocks to register.)  Tri3 faces on
+Tet4 and Wedge6 elements are therefore two parts and two algorithms.  This
+is required for face:element algorithms.  A face-only algorithm does not
+use the element topology, so its two algorithms run the same face kernel on
+different faces.
 
 \subsubsection{Registration and execution}
 
@@ -937,16 +966,61 @@ template <typename Alg, typename... Args>
 void add_algorithm(AlgorithmType type, Part* part, Args&&... args);
 \end{lstlisting}
 The first call for a key constructs \texttt{Alg(bulk, part, linsys,
-args...)}; later calls for that key only add the part.  A later call with a different algorithm class on an existing key is not
-rejected: its part is added to the existing algorithm and the new term is
-never assembled.
-A second PDE term on the same block, such as a time term next to
-diffusion, would be dropped this way (Section~\ref{sec:open}).
+args...)}; later calls for that key only add the part.
 
+\subsubsection{Several algorithms on the same parts}
+
+Because the class is in the key, different algorithm classes registered
+on the same block or sideblock are separate algorithms, each with one
+launch and one \texttt{sum\_into} per entity.  This matches the usual
+split of a transport equation, as in Mare-Nalu: one SCS element algorithm
+for advection and diffusion, and one SCV element algorithm for the time
+term and sources.
+
+Variants, such as an advection stabilization or a source term, are
+separate plain algorithm classes, not template policies and not switches
+inside kernels.  Shared physics lives in free \texttt{KOKKOS\_FUNCTION}
+helpers, as the geometry does, and the choice is made once on the host,
+where the algorithms are registered:
 \begin{lstlisting}
-initialize_connectivity():  every algorithm's connections; linsys.finalize()
-execute():                  linsys.zero(); every algorithm; linsys.load_complete()
+if (stabilization == "upwind")
+  driver.add_algorithm<AssembleAdvDiffUpwindScsElemAlg>(INTERIOR, block, ...);
+else
+  driver.add_algorithm<AssembleAdvDiffSucvScsElemAlg>(INTERIOR, block, ...);
 \end{lstlisting}
+Each kernel then contains only the code it runs.
+
+\subsubsection{From several algorithms to one linear system}\label{sec:manyalgs}
+
+The driver's \texttt{initialize\_connectivity()} collects the connections
+of every algorithm, then calls \texttt{linsys.finalize()}, so all algorithms share one
+graph, one matrix and one right-hand side.  \texttt{execute()} is:
+\begin{lstlisting}
+linsys.zero();                   // matrix and rhs values to 0
+for each algorithm:              // one after another, in key order
+  for each element or face:      // in parallel on the device
+    compute lhs[], rhs[]         // small arrays, this entity only
+    sum_into(nodes, lhs, rhs)    // add to this rank's matrix and rhs
+linsys.load_complete();          // once: MPI, shared rows to owners
+\end{lstlisting}
+There are three levels of data:
+\begin{enumerate}
+\item \emph{Entity.}  \texttt{lhs} and \texttt{rhs} are stack arrays in the
+kernel, for one element or face of one algorithm.  Algorithms do not share
+them.
+\item \emph{Rank.}  \texttt{sum\_into} adds them, atomically, to the one
+matrix and right-hand side held by this rank, which have rows for its
+owned and shared nodes.  The contributions of different algorithms meet
+here.  There is no MPI communication.
+\item \emph{Global.}  \texttt{load\_complete()} adds each shared row into
+the row of the rank that owns it.  This is the only communication in the
+assembly, and it happens once however many algorithms ran.
+\end{enumerate}
+For the heat conduction problem, an element is visited twice, once for
+diffusion and once for the time term, with one \texttt{sum\_into} each; a
+wall face adds a third to its element's rows.  Adding an algorithm
+therefore costs another gather, geometry evaluation and \texttt{sum\_into}
+per entity, but no additional communication.
 
 \subsection{Residual Form}
 
@@ -972,14 +1046,14 @@ updates $T \leftarrow T^{\ast} + \delta T$ on the device.  For a linear
 problem one such step converges; a nonlinear problem repeats it
 (Picard or Newton) without any change to the algorithms.
 
-\section{Steady Heat Conduction}\label{sec:heat}
+\section{Heat Conduction}\label{sec:heat}
 
-Steady heat conduction is the first physics built on the linear system:
-two solver algorithms, an element algorithm for interior diffusion and a
-face:element algorithm for the wall temperature, solved with GMRES and
-Jacobi.
+Heat conduction is the first physics built on the linear system: four
+solver algorithms, two element algorithms on the same block (SCS
+diffusion and the SCV time term), a face:element algorithm for the wall
+temperature and a face algorithm for convection, solved with GMRES and Jacobi each time step.
 
-Both algorithms assemble in residual form: lhs $=\partial(\text{flux})/
+All four assemble in residual form: lhs $=\partial(\text{flux})/
 \partial T$ and rhs $=-\text{flux}$ at the current temperature, computed
 from the actual fluxes.  The solve gives the increment $\delta T$, which is
 copied to the \texttt{tTmp} field and added to the temperature on the
@@ -987,14 +1061,16 @@ device.
 
 \subsection{Problem}
 
-\[
--\nabla\cdot(k\nabla T) = 0 \ \text{in } \Omega,
-\qquad T = T_w \ \text{on walls},
-\qquad -k\nabla T\cdot\mathbf{n} = 0 \ \text{elsewhere}.
-\]
+\begin{gather*}
+\rho c_p\frac{\partial T}{\partial t} - \nabla\cdot(k\nabla T) = 0 \ \text{in } \Omega, \\
+T = T_w \ \text{or}\ -k\nabla T\cdot\mathbf{n} = h_c(T - T^{\infty}) \ \text{on walls},
+\qquad
+-k\nabla T\cdot\mathbf{n} = 0 \ \text{elsewhere}.
+\end{gather*}
 Integrating over the control volume of node $i$ gives the CVFEM balance
-of outward fluxes
-$\sum_{\mathrm{scs}} -k\nabla T\cdot\mathbf{A} + \sum_{\mathrm{bip}}
+of the time term and outward fluxes
+$\int_{V_i}\rho c_p\,\partial T/\partial t\,dV
++ \sum_{\mathrm{scs}} -k\nabla T\cdot\mathbf{A} + \sum_{\mathrm{bip}}
 q_w = 0$.  Adiabatic boundaries contribute nothing and need no algorithm.
 
 \subsection{Interior diffusion: \texttt{AssembleDiffusionScsElemAlg}}
@@ -1028,7 +1104,7 @@ conductivity is a nodal field interpolated to each integration point.
 \subsection{Wall temperature: \texttt{AssembleDiffusionScsPenaltyWallAlg}}
 
 Registered as \texttt{WALL} on each sideblock of the wall surfaces; key
-$\{\texttt{WALL}, \text{Tri3}, \text{Tet4}\}$, so both walls share one
+$\{\texttt{WALL}, \text{Tri3}, \text{Tet4}\}$, so all such walls share one
 algorithm.  \texttt{execute()} is \texttt{dispatch\_face\_element()},
 which checks the pair, and \texttt{initialize\_connectivity()} is
 \texttt{build\_face\_elem\_to\_node\_graph(partVec\_)}.  The specified temperature is a face-rank field
@@ -1063,6 +1139,86 @@ rhs[n]           -= q_w
 \end{lstlisting}
 This is Mare-Nalu's \texttt{ScalarFluxPenaltyElemKernel}.
 
+\subsection{Convection: \texttt{AssembleConvectionScsWallAlg}}\label{sec:faceonly}
+
+Some wall conditions need only the face.  The example is convection to a
+surrounding temperature $T^{\infty}$ with heat transfer coefficient $h_c$,
+registered as \texttt{WALL} on the sideblocks of its surfaces.  At each face integration point with nearest node $n$, the
+outward flux is
+\[
+q_w = h_c\,(T_{\mathrm{bip}} - T^{\infty}_{\mathrm{bip}})\,|\mathbf{A}|.
+\]
+This has the form of the penalty term of the weak wall temperature above,
+with $\lambda \rightarrow h_c$ and $T_w \rightarrow T^{\infty}$.  The
+difference is what the element is needed for:
+\begin{itemize}
+\item \emph{Weak wall temperature.}  The flux is unknown, so it is
+evaluated from the solution, $-k\nabla T\cdot\mathbf{A}$, and the penalty
+drives $T$ to $T_w$.  Both $\nabla T$ and $L$ use all of the element's
+nodes: a face:element algorithm.
+\item \emph{Convection.}  The condition itself gives the flux,
+$-k\nabla T\cdot\mathbf{n} = h_c(T - T^{\infty})$, so $q_w$ replaces the
+gradient term.  $T_{\mathrm{bip}}$ uses the face nodes only: a face
+algorithm.
+\end{itemize}
+The assembly is
+\begin{lstlisting}
+execute():                  dispatch_face()
+initialize_connectivity():  linsys_.build_face_to_node_graph(partVec_)
+
+h_c, T, Tinf at ip = sum_c N_c(ip) (h_c, T, Tinf)_c
+lhs(n, c) += h_c |A| N_c(ip)                  for face nodes c
+rhs[n]    -= h_c |A| (T - Tinf)
+\end{lstlisting}
+with \texttt{lhs} sized by the face nodes ($3\times3$ for a Tri3, where the
+weak wall temperature has $4\times4$ for a Tet4).  $h_c$ and $T^{\infty}$
+are the nodal fields \texttt{heat\_transfer\_coefficient} and
+\texttt{reference\_temperature}, as in Mare-Nalu, defined only on the
+convection surfaces, set per part and interpolated to the integration
+points.  Two convection surfaces that meet share the nodes on their common
+edge, so those nodes hold one value of each field, that of the surface set
+last; a face-rank field, as for \texttt{wall\_temperature}, has no such
+overlap.
+
+A specified flux $q_n$ (outward, per unit area), not yet in the code, is
+simpler still: $q_w = q_n|\mathbf{A}|$ does not depend on $T$, so only the
+right-hand side is assembled.
+
+The two kinds of wall are mixed by registering each on its own surfaces:
+\begin{lstlisting}
+for (sideBlock : surface_2->subsets())        // face:element
+  driver.add_algorithm<AssembleDiffusionScsPenaltyWallAlg>(
+    WALL, sideBlock, ...);
+for (sideBlock : surface_1->subsets())        // face only
+  driver.add_algorithm<AssembleConvectionScsWallAlg>(
+    WALL, sideBlock, ...);
+\end{lstlisting}
+Both are \texttt{WALL}; the class in the key keeps them separate
+(Section~\ref{sec:solverdriver}).
+
+\subsection{Time term: \texttt{AssembleTimeScvElemAlg}}
+
+Registered as \texttt{INTERIOR} on the same element block as diffusion;
+it is a different class, so the driver keeps it as a separate algorithm
+(Section~\ref{sec:solverdriver}).  It is an element algorithm using the
+SCV class (\texttt{Traits::Scv}, \texttt{Tet4SCVElement}):
+\texttt{execute()} is \texttt{dispatch\_element()} and
+\texttt{initialize\_connectivity()} is
+\texttt{build\_elem\_to\_node\_graph(partVec\_)}.  Per element: gather
+coordinates, $\rho$, $c_p$, $T$ and $T^{\mathrm{old}}$; compute the SCV
+volumes (\texttt{determinant}); then, with backward Euler and a
+consistent mass, at each SCV integration point owned by node
+$n = \texttt{ip\_node}(s)$:
+\begin{lstlisting}
+rho_ip, cp_ip, T_ip, Told_ip = sum_c N(s,c) (rho, cp, T, Told)_c
+massFac = rho_ip * cp_ip * V_s / dt
+lhs(n,c) += massFac * N(s,c)            for all element nodes c
+rhs[n]   -= massFac * (T_ip - Told_ip)
+\end{lstlisting}
+$T$ and $T^{\mathrm{old}}$ are the new and old states of the two-state
+\texttt{temperature} field.  The time step $\Delta t$ is a
+constructor argument, set once by the caller.
+
 \subsection{Why the matrix is nonsymmetric}
 
 The wall term is the CVFEM counterpart of a Nitsche (interior-penalty)
@@ -1083,10 +1239,14 @@ lost by accepting this.
 \toprule
 Field & Rank, size & Role \\
 \midrule
-\texttt{temperature} & node, 1 & unknown; initial 300 \\
+\texttt{temperature} & node, 1, 2 states & unknown (new, old); initial 300 \\
 \texttt{tTmp} & node, 1 & increment $\delta T$ from the solve \\
 \texttt{thermal\_conductivity} & node, 1 & $k$; initial 1 \\
+\texttt{density} & node, 1 & $\rho$; initial 1 \\
+\texttt{specific\_heat} & node, 1 & $c_p$; initial 2 \\
 \texttt{wall\_temperature} & face, ips per face & $T_w$ per wall part \\
+\texttt{heat\_transfer\_coefficient} & node, 1 & $h_c$ on convection walls \\
+\texttt{reference\_temperature} & node, 1 & $T^{\infty}$ on convection walls \\
 \texttt{linear\_system\_local\_ids} & node, 2 (int) & row and column local ids \\
 \bottomrule
 \end{tabular}
@@ -1104,43 +1264,67 @@ linsys.register_nodes(selectField(localIds));
 SolverAlgDriver driver(bulk, linsys);
 driver.add_algorithm<AssembleDiffusionScsElemAlg>(
   INTERIOR, &tet4Block, coordinates, temperature, conductivity);
-for (wall : {surface_1, surface_2})
-  for (sideBlock : wall->subsets())
-    driver.add_algorithm<AssembleDiffusionScsPenaltyWallAlg>(
-      WALL, sideBlock, coordinates, temperature, wallTemperature,
-      conductivity, penaltyFactor);
+driver.add_algorithm<AssembleTimeScvElemAlg>(
+  INTERIOR, &tet4Block, coordinates, density, specificHeat, temperature,
+  dt);
+for (sideBlock : surface_2->subsets())
+  driver.add_algorithm<AssembleDiffusionScsPenaltyWallAlg>(
+    WALL, sideBlock, coordinates, temperature, wallTemperature,
+    conductivity, penaltyFactor);
+for (sideBlock : surface_1->subsets())
+  driver.add_algorithm<AssembleConvectionScsWallAlg>(
+    WALL, sideBlock, coordinates, temperature, heatTransferCoeff,
+    referenceTemperature);
 
 driver.initialize_connectivity();     // graph, finalize
-driver.execute();                     // zero, assemble, load_complete
-linsys.solve(x, "GMRES", "Jacobi", 1e-12, 5000, its);
-linsys.copy_tpetra_to_stk(x, tTmp);
-field_axpy<DeviceSpace>(1.0, tTmp, temperature, selectField(temperature));
+write output;                         // initial condition, time 0
+for (step = 1; step <= numSteps; ++step) {
+  driver.execute();                   // zero, assemble, load_complete
+  linsys.solve(x, "GMRES", "Jacobi", 1e-12, 5000, its);
+  linsys.copy_tpetra_to_stk(x, tTmp);
+  field_axpy<DeviceSpace>(1.0, tTmp, temperature, selectField(temperature));
+  if (step % outputFrequency == 0)
+    write output;                     // after temperature.sync_to_host()
+  field_copy<DeviceSpace>(temperature, temperatureOld, ...);  // Told = T
+}
 \end{lstlisting}
+The old state is set by a device copy at the end of each step; it is a
+device write, so no synchronization is needed.
 
 \subsection{Verification}\label{sec:heatverify}
 
 \texttt{HeatConductionSolveTest}: a Tet4 cube of half-width
-$L \approx \pi$, $T_w = 300$ on \texttt{surface\_1} ($z = L$) and $600$ on
-\texttt{surface\_2} ($z = -L$), adiabatic elsewhere, uniform $k = 1$,
-initial $T = 300$, RCB decomposition on read.  The exact solution is
-linear in $z$ and CVFEM reproduces linear fields exactly, so the discrete
-solution must match it to solver tolerance.  The test checks
-convergence, the maximum nodal error over owned and shared nodes, the
-linear residual, and the reduction of the reassembled residual after the
-update.
+$L \approx \pi$, convection with $h_c = 5$ and $T^{\infty} = 300$ on
+\texttt{surface\_1} ($z = L$), $T_w = 600$ on \texttt{surface\_2}
+($z = -L$), adiabatic elsewhere, uniform $k = 1$,
+$\rho = 1$, $c_p = 2$, initial $T = 300$, RCB decomposition on read.  The
+test marches 200 backward-Euler steps with $\Delta t = 1$ and writes the
+temperature at time zero and every 5 steps.  At steady state the flux conducted through the cube equals
+the flux convected away,
+\[
+q = \frac{T_w - T^{\infty}}{2L/k + 1/h_c},
+\qquad
+T(z = L) = T^{\infty} + \frac{q}{h_c} \approx 309.25,
+\]
+so the steady solution is linear in $z$ and CVFEM reproduces it exactly; the slowest mode decays by about
+$0.9$ per step, so after 200 steps the transient has decayed to well
+below $10^{-6}$ of the initial difference.  The test checks convergence
+of every solve, the maximum nodal error against the steady solution over
+owned and shared nodes, the largest linear residual, and the residual
+reassembled after the last update relative to the first step's.
 
 \begin{center}
 \begin{tabular}{lcc}
 \toprule
 & 1 rank & 2 ranks \\
 \midrule
-GMRES iterations (Jacobi) & 107 & 107 \\
-$\max|T - T_{\mathrm{exact}}|$ & $1.38\times10^{-9}$ & $1.38\times10^{-9}$ \\
-linear relative residual & $9.64\times10^{-13}$ & $9.64\times10^{-13}$ \\
-$|R_0|$ & $2711.2$ & $2711.2$ \\
-$|R(T)|/|R_0|$ after update & $9.64\times10^{-13}$ & $9.64\times10^{-13}$ \\
-graph build on the host (s) & $0.037$ & $0.020$ \\
-first assembly (s) & $0.14$ & $0.075$ \\
+GMRES iterations per step (Jacobi) & 59 & 59 \\
+$\max|T - T_{\mathrm{steady}}|$ after 200 steps & $4.00\times10^{-8}$ & $4.00\times10^{-8}$ \\
+largest linear relative residual & $9.99\times10^{-13}$ & $9.99\times10^{-13}$ \\
+$|R_0|$ (first step) & $2711.2$ & $2711.2$ \\
+$|R(T)|/|R_0|$ after the last update & $1.08\times10^{-15}$ & $1.08\times10^{-15}$ \\
+graph build on the host (s) & $0.064$ & $0.038$ \\
+first assembly (s) & $0.23$ & $0.13$ \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -1150,7 +1334,7 @@ ranks, on the Kokkos Serial build.  The graph build is the driver's
 \texttt{initialize\_connectivity}, which ends in
 \texttt{LinearSystem::finalize}.  The graph is built on the
 host once (Section~\ref{sec:hostbuild}); it costs about
-a quarter of one assembly, and every assembly and solve after it runs on
+a third of one assembly, and every assembly and solve after it runs on
 the device.  The first assembly includes one-time device set-up, so later
 assemblies are cheaper and the ratio is a lower bound.  The graph has
 exact row lengths: 32312 nonzeros on one rank, split 18030 and 14282
@@ -1162,9 +1346,10 @@ The test writes \texttt{heat\_conduction\_solve.exo} for inspection.
 
 \begin{enumerate}
 \item One algorithm object operates on multiple parts through a single
-\texttt{partVec\_}.  A second algorithm class registered for the same
-type is not rejected today: its part joins the first algorithm, which is
-an open item (a guard in \texttt{add\_algorithm}).
+\texttt{partVec\_}; different classes on the same parts are separate
+algorithms.
+\item Variants are separate algorithm classes chosen at registration; no
+template policies on algorithms and no switches inside kernels.
 \item Topology dispatch is shared (\texttt{TopologyDispatch}); supported
 topologies are listed once.
 \item One Kokkos team represents one bucket; elements are distributed
@@ -1190,20 +1375,10 @@ stencil.
 \item \textbf{GPU.}  Nothing has yet been compiled or run with CUDA or
 HIP (the Trilinos build is Kokkos Serial).  Needed: a CUDA/HIP build with
 STK debug checks; FE Tpetra device writes are unverified on a GPU.
-\item \textbf{Several PDE terms per key.}  A second algorithm class
-registered on an existing key (a time term next to diffusion, or a second
-field algorithm of the same type) is silently added to the existing
-algorithm and never runs.  First step: a guard in \texttt{add\_algorithm}
-that throws when the algorithm on a key is not of the class being added.
-Then either one algorithm per term (the term in the key, or an
-\texttt{AlgorithmType} per term), simple but with a gather and a
-\texttt{sum\_into} per term; or, as in Mare-Nalu, one element solver
-algorithm per key holding a list of kernels (time, advection, diffusion,
-source) that share the gather and a single \texttt{sum\_into}, which
-gives fused assembly without writing every combination by hand.
 \item \textbf{AlgorithmDriver keying.}  Key the field
-\texttt{AlgorithmDriver} by \texttt{AlgorithmKey} and register sideblocks
-instead of surface supersets, as the \texttt{SolverAlgDriver} does.
+\texttt{AlgorithmDriver} by the full \texttt{AlgorithmKey} (with the
+face:element pair) and register sideblocks instead of surface supersets,
+as the \texttt{SolverAlgDriver} does.
 \item \textbf{Graph construction on the device.}  Only if the timer shows
 the host build matters with changing connectivity
 (Section~\ref{sec:hostbuild}).
@@ -1215,6 +1390,10 @@ element classes (with the shifted gradient option for hexes, as
 Quad4:Wedge6 and Quad4:Hex8, and a debug check of the face permutation.
 The SCV \texttt{grad\_op} uses the constant Tet4 gradient; a Hex8 class
 must evaluate it at each SCV point.
+\item \textbf{Time integration.}  The time step is a constant passed to
+\texttt{AssembleTimeScvElemAlg} at construction; it should come from a
+time integrator shared with the driver loop, with BDF2 as in Mare-Nalu.  The old state is
+a device copy; STK state rotation is the alternative.
 \item \textbf{Variable conductivity.}  With uniform $k$ the heat
 conduction solution does not depend on $k$; a variable-$k$ exact solution
 is needed to test the conductivity path.

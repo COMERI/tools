@@ -166,6 +166,8 @@ add_cvfem_unit_test(cvfem_heat_conduction_solve_unit_test
     src/algorithm/SolverAlgDriver.cpp
     src/diffusion/AssembleDiffusionScsElemAlg.cpp
     src/diffusion/AssembleDiffusionScsPenaltyWallAlg.cpp
+    src/diffusion/AssembleConvectionScsWallAlg.cpp
+    src/time/AssembleTimeScvElemAlg.cpp
 )
 
 add_test(

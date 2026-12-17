@@ -93,6 +93,10 @@ public:
   // every node of that element.
   void build_elem_to_node_graph(const stk::mesh::PartVector& parts);
 
+  // Host: every node of each locally owned face of the parts connects to every
+  // node of that face.
+  void build_face_to_node_graph(const stk::mesh::PartVector& parts);
+
   // Host: for each locally owned face of the parts, every node of the face's
   // element connects to every node of that element.
   void build_face_elem_to_node_graph(const stk::mesh::PartVector& parts);
