@@ -398,15 +398,26 @@ main(int argc, char** argv)
         io.create_output_mesh(outputFile,
                               stk::io::WRITE_RESULTS);
 
-      io.add_field(outputFileIndex,
-                   temperature);
+      const std::vector<stk::mesh::Field<double>*> outputFields = {
+        &temperature,
+        &density,
+        &specificHeat,
+        &heatTransferCoeff,
+        &referenceTemperature};
+
+      for (stk::mesh::Field<double>* field : outputFields) {
+        io.add_field(outputFileIndex,
+                     *field);
+      }
 
       io.write_output_mesh(outputFileIndex);
 
-      auto writeTemperature = [&](const double outputTime) {
-        // Temperature was last written on the device; explicit sync to the
-        // host for output.
-        temperature.sync_to_host();
+      auto writeOutput = [&](const double outputTime) {
+        // The output fields were last written on the device; explicit sync to
+        // the host for output.
+        for (stk::mesh::Field<double>* field : outputFields) {
+          field->sync_to_host();
+        }
 
         io.begin_output_step(outputFileIndex,
                              outputTime);
@@ -431,7 +442,7 @@ main(int argc, char** argv)
       double time = 0.0;
 
       // Initial condition.
-      writeTemperature(time);
+      writeOutput(time);
 
       for (int step = 1; step <= numSteps; ++step) {
 
@@ -519,7 +530,7 @@ main(int argc, char** argv)
         }
 
         if (step % outputFrequency == 0) {
-          writeTemperature(time);
+          writeOutput(time);
         }
 
         // Old state for the next step: Told = T on the device.

@@ -1284,7 +1284,7 @@ for (step = 1; step <= numSteps; ++step) {
   linsys.copy_tpetra_to_stk(x, tTmp);
   field_axpy<DeviceSpace>(1.0, tTmp, temperature, selectField(temperature));
   if (step % outputFrequency == 0)
-    write output;                     // after temperature.sync_to_host()
+    write output;                     // after sync_to_host() of its fields
   field_copy<DeviceSpace>(temperature, temperatureOld, ...);  // Told = T
 }
 \end{lstlisting}
@@ -1299,8 +1299,10 @@ $L \approx \pi$, convection with $h_c = 5$ and $T^{\infty} = 300$ on
 ($z = -L$), adiabatic elsewhere, uniform $k = 1$,
 $\rho = 1$, $c_p = 2$, initial $T = 300$, RCB decomposition on read.  The
 test marches 200 backward-Euler steps with $\Delta t = 1$ and writes the
-temperature at time zero and every 5 steps.  At steady state the flux conducted through the cube equals
-the flux convected away,
+temperature, density, specific heat, heat transfer coefficient and
+reference temperature at time zero and every 5 steps; the last two are
+zero in the file away from the convection surface.  At steady state the
+flux conducted through the cube equals the flux convected away,
 \[
 q = \frac{T_w - T^{\infty}}{2L/k + 1/h_c},
 \qquad
