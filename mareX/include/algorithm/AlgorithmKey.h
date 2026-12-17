@@ -17,11 +17,14 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <typeindex>
+#include <typeinfo>
 #include <vector>
 
-// Identifies an algorithm by its type and the face:element topology pair it
-// assembles. Interior algorithms have no face topology. A driver keeps one
-// algorithm per key, so each face:element pair gets its own algorithm.
+// Identifies an algorithm by its type, the face:element topology pair it
+// assembles and its class. Interior algorithms have no face topology. A driver
+// keeps one algorithm per key, so each face:element pair gets its own
+// algorithm, and different classes on the same parts are separate algorithms.
 
 namespace mare{
 
@@ -30,11 +33,13 @@ struct AlgorithmKey
   AlgorithmType type;
   stk::topology faceTopo;
   stk::topology elemTopo;
+  std::type_index algClass = typeid(void);  // set by the driver
 
   bool operator<(const AlgorithmKey& rhs) const
   {
-    return std::make_tuple(type, faceTopo.value(), elemTopo.value())
-      < std::make_tuple(rhs.type, rhs.faceTopo.value(), rhs.elemTopo.value());
+    return std::make_tuple(type, faceTopo.value(), elemTopo.value(), algClass)
+      < std::make_tuple(
+          rhs.type, rhs.faceTopo.value(), rhs.elemTopo.value(), rhs.algClass);
   }
 };
 

@@ -18,13 +18,15 @@
 
 #include <map>
 #include <memory>
+#include <typeindex>
+#include <typeinfo>
 #include <utility>
 
 // Owns the algorithms that accumulate into one nodal field, one per
-// AlgorithmType. execute() zeroes the field wherever it is defined (pre_work),
-// runs every algorithm in AlgorithmType order, and sums the field across
-// shared nodes (post_work). The algorithms only accumulate, so their order does
-// not matter.
+// AlgorithmType and class. execute() zeroes the field wherever it is defined
+// (pre_work), runs every algorithm in AlgorithmType order, and sums the field
+// across shared nodes (post_work). The algorithms only accumulate, so their
+// order does not matter.
 
 namespace mare{
 
@@ -38,18 +40,19 @@ public:
 
   virtual ~AlgorithmDriver() = default;
 
-  // Add a part to the algorithm of the given type. The first call for a type
-  // constructs Alg(bulk, part, args...). Later calls for that type only add the
-  // part; their args are not used.
+  // Add a part to the Alg algorithm of the given type. The first call for a
+  // type and class constructs Alg(bulk, part, args...). Later calls only add
+  // the part; their args are not used. Another class is a separate algorithm.
   template <typename Alg, typename... Args>
   void add_algorithm(
     const AlgorithmType type,
     stk::mesh::Part* part,
     Args&&... args)
   {
-    auto it = algMap_.find(type);
+    const Key key = {type, typeid(Alg)};
+    auto it = algMap_.find(key);
     if (it == algMap_.end()) {
-      algMap_[type] =
+      algMap_[key] =
         std::make_unique<Alg>(
           bulk_,
           part,
@@ -83,7 +86,10 @@ protected:
 
 private:
 
-  std::map<AlgorithmType,
+  // Algorithm type, then class.
+  using Key = std::pair<AlgorithmType, std::type_index>;
+
+  std::map<Key,
     std::unique_ptr<Algorithm>> algMap_;
 };
 

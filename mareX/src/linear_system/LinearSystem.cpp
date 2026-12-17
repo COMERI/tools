@@ -137,6 +137,24 @@ LinearSystem::build_elem_to_node_graph(
 }
 
 void
+LinearSystem::build_face_to_node_graph(
+  const stk::mesh::PartVector& parts)
+{
+  const stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
+
+  const stk::mesh::Selector s_owned =
+    stk::mesh::Selector(metaData.locally_owned_part())
+    & stk::mesh::selectUnion(parts);
+
+  for (const stk::mesh::Bucket* bucket :
+         bulk_.get_buckets(metaData.side_rank(), s_owned)) {
+    for (size_t i = 0; i < bucket->size(); ++i) {
+      connect_all(bucket->begin_nodes(i), bucket->num_nodes(i));
+    }
+  }
+}
+
+void
 LinearSystem::build_face_elem_to_node_graph(
   const stk::mesh::PartVector& parts)
 {
@@ -388,8 +406,9 @@ LinearSystem::solve(
   // Tolerance is on the residual relative to the initial residual (Belos default).
   solverParams->set("Convergence Tolerance", tolerance);
   solverParams->set("Maximum Iterations", maxIterations);
+  // Errors and warnings only; the caller reports iterations.
   solverParams->set("Verbosity",
-                    Belos::Errors + Belos::Warnings + Belos::FinalSummary);
+                    Belos::Errors + Belos::Warnings);
 
   // Solver chosen by name.
   Belos::SolverFactory<Scalar, MultiVector, OP> factory;

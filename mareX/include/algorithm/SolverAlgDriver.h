@@ -20,8 +20,8 @@
 #include <utility>
 
 // Owns the algorithms that assemble into one LinearSystem, one per
-// AlgorithmKey: the algorithm type and the face:element topology pair of its
-// parts. initialize_connectivity() collects every algorithm's connections and
+// AlgorithmKey: the algorithm type, the face:element topology pair of its
+// parts and its class. initialize_connectivity() collects every algorithm's connections and
 // finalizes the linear system; call it once, before execute(). execute() zeroes
 // the linear system (pre_work), runs the algorithms, and completes the assembly
 // (post_work). The algorithms only accumulate, so their order does not matter.
@@ -40,18 +40,20 @@ public:
 
   virtual ~SolverAlgDriver() = default;
 
-  // Add a part to the algorithm of the given type and the part's face:element
-  // topology pair. The first call for a key constructs
+  // Add a part to the Alg algorithm of the given type and the part's
+  // face:element topology pair. The first call for a key constructs
   // Alg(bulk, part, linsys, args...). Later calls for that key only add the
-  // part; their args are not used.
+  // part; their args are not used. Another class on the same parts is a
+  // separate algorithm.
   template <typename Alg, typename... Args>
   void add_algorithm(
     const AlgorithmType type,
     stk::mesh::Part* part,
     Args&&... args)
   {
-    const AlgorithmKey key =
+    AlgorithmKey key =
       make_algorithm_key(bulk_.mesh_meta_data(), type, *part);
+    key.algClass = typeid(Alg);
 
     auto it = algMap_.find(key);
     if (it == algMap_.end()) {
