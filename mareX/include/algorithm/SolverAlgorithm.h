@@ -15,8 +15,8 @@
 
 // Interface for an algorithm that assembles into a LinearSystem. Besides
 // execute(), it declares the matrix connections it will write in
-// initialize_connectivity(), which the SolverAlgDriver calls before the linear
-// system is finalized. Duplicate connections are removed by the LinearSystem.
+// initialize_connectivity(), usually one call to a LinearSystem graph builder,
+// which the SolverAlgDriver calls before the linear system is finalized.
 
 namespace mare{
 
@@ -30,17 +30,15 @@ public:
     stk::mesh::BulkData& bulk,
     stk::mesh::Part* part,
     LinearSystem& linsys)
-    : bulk_(bulk),
+    : Algorithm(bulk, part),
       linsys_(linsys)
   {
-    add_part(part);
+    // nothing to do
   }
 
   virtual void initialize_connectivity() = 0;
 
 protected:
-
-  stk::mesh::BulkData& bulk_;
 
   LinearSystem& linsys_;
 };

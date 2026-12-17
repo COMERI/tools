@@ -121,6 +121,54 @@ LinearSystem::add_connection(
 }
 
 void
+LinearSystem::build_elem_to_node_graph(
+  const stk::mesh::PartVector& parts)
+{
+  const stk::mesh::Selector s_owned =
+    stk::mesh::Selector(bulk_.mesh_meta_data().locally_owned_part())
+    & stk::mesh::selectUnion(parts);
+
+  for (const stk::mesh::Bucket* bucket :
+         bulk_.get_buckets(stk::topology::ELEM_RANK, s_owned)) {
+    for (size_t i = 0; i < bucket->size(); ++i) {
+      connect_all(bucket->begin_nodes(i), bucket->num_nodes(i));
+    }
+  }
+}
+
+void
+LinearSystem::build_face_elem_to_node_graph(
+  const stk::mesh::PartVector& parts)
+{
+  const stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
+
+  const stk::mesh::Selector s_owned =
+    stk::mesh::Selector(metaData.locally_owned_part())
+    & stk::mesh::selectUnion(parts);
+
+  for (const stk::mesh::Bucket* bucket :
+         bulk_.get_buckets(metaData.side_rank(), s_owned)) {
+    for (size_t i = 0; i < bucket->size(); ++i) {
+      // A boundary face has one element.
+      const stk::mesh::Entity elem = bucket->begin_elements(i)[0];
+      connect_all(bulk_.begin_nodes(elem), bulk_.num_nodes(elem));
+    }
+  }
+}
+
+void
+LinearSystem::connect_all(
+  const stk::mesh::Entity* nodes,
+  const unsigned numNodes)
+{
+  for (unsigned a = 0; a < numNodes; ++a) {
+    for (unsigned b = 0; b < numNodes; ++b) {
+      add_connection(nodes[a], nodes[b]);
+    }
+  }
+}
+
+void
 LinearSystem::finalize()
 {
   if (finalized_) {

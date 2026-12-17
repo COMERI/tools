@@ -7,7 +7,6 @@
 
 #include "diffusion/AssembleDiffusionScsElemAlg.h"
 
-#include "element/CVFEMElementTraits.h"
 #include "linear_system/LinearSystem.h"
 
 #include <Kokkos_Core.hpp>
@@ -188,7 +187,7 @@ AssembleDiffusionScsElemAlg(
   stk::mesh::Field<double>& coordinates,
   stk::mesh::Field<double>& temperature,
   stk::mesh::Field<double>& conductivity)
-  : SolverAlgorithm(bulk, part, linsys),
+  : TopologyDispatch(bulk, part, linsys),
     coordinates_(coordinates),
     temperature_(temperature),
     conductivity_(conductivity)
@@ -199,60 +198,23 @@ AssembleDiffusionScsElemAlg(
 void
 AssembleDiffusionScsElemAlg::initialize_connectivity()
 {
-  stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-
-  // Same elements that execute() assembles.
-  stk::mesh::Selector s_tet4 =
-    metaData.locally_owned_part()
-    & stk::mesh::selectUnion(partVec_)
-    & metaData.get_topology_root_part(
-        stk::topology::TETRAHEDRON_4);
-
-  // Every node of an element connects to every node of that element.
-  const stk::mesh::BucketVector& buckets =
-    bulk_.get_buckets(stk::topology::ELEM_RANK, s_tet4);
-
-  for (const stk::mesh::Bucket* bucket : buckets) {
-    for (size_t i = 0; i < bucket->size(); ++i) {
-
-      const stk::mesh::Entity* nodes = bucket->begin_nodes(i);
-      const unsigned numNodes = bucket->num_nodes(i);
-
-      for (unsigned a = 0; a < numNodes; ++a) {
-        for (unsigned b = 0; b < numNodes; ++b) {
-          linsys_.add_connection(nodes[a], nodes[b]);
-        }
-      }
-    }
-  }
+  linsys_.build_elem_to_node_graph(partVec_);
 }
 
 void
 AssembleDiffusionScsElemAlg::execute()
 {
-  stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-
-  // Select locally owned elements belonging to all parts
-  // associated with this algorithm.
-  stk::mesh::Selector s_locally_owned_union =
-    metaData.locally_owned_part()
-    & stk::mesh::selectUnion(partVec_);
-
-  // Tet4 elements (add more topos if needed)
-  stk::mesh::Selector s_tet4 =
-    s_locally_owned_union
-    & metaData.get_topology_root_part(
-        stk::topology::TETRAHEDRON_4);
-
-  execute_element<cvfem::Tet4SCSElement>(s_tet4);
+  dispatch_element();
 }
 
 
-template <typename Element>
+template <typename Traits>
 void
 AssembleDiffusionScsElemAlg::execute_element(
   const stk::mesh::Selector& selector)
 {
+  using Element = typename Traits::Scs;
+
   // Update the NGP mesh.
   stk::mesh::NgpMesh& ngpMesh =
     stk::mesh::get_updated_ngp_mesh(bulk_);
@@ -316,11 +278,5 @@ AssembleDiffusionScsElemAlg::execute_element(
         bucketId);
     });
 }
-
-// Explicit template instantiations.
-template void
-AssembleDiffusionScsElemAlg::execute_element<
-  cvfem::Tet4SCSElement>(
-    const stk::mesh::Selector& selector);
 
 } // namespace mare

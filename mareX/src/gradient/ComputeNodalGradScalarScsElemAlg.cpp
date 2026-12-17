@@ -176,43 +176,29 @@ ComputeNodalGradScalarScsElemAlg(
   stk::mesh::Field<double>& dualNodalVolume,
   stk::mesh::Field<double>& scalarQ,
   stk::mesh::Field<double>& gradScalarQ)
-  : bulk_(bulk),
+  : TopologyDispatch(bulk, part),
     coordinates_(coordinates),
     dualNodalVolume_(dualNodalVolume),
     scalarQ_(scalarQ),
     gradScalarQ_(gradScalarQ)
 {
-  partVec_.push_back(part);
+  // nothing to do
 }
 
 void
 ComputeNodalGradScalarScsElemAlg::execute()
 {
-  stk::mesh::MetaData& metaData = bulk_.mesh_meta_data();
-
-  // Select locally owned elements belonging to all parts
-  // associated with this algorithm.
-  stk::mesh::Selector s_locally_owned_union =
-    metaData.locally_owned_part()
-    & stk::mesh::selectUnion(partVec_);
-
-  // Tet4 elements (add more topos if needed)
-  stk::mesh::Selector s_tet4 =
-    s_locally_owned_union
-    & metaData.get_topology_root_part(
-        stk::topology::TETRAHEDRON_4);
-
-  execute_element<cvfem::Tet4SCSElement>(s_tet4);
-
-  // Computed field current in device memory; synchronize to host only for I/O.
+  dispatch_element();
 }
 
 
-template <typename Element>
+template <typename Traits>
 void
 ComputeNodalGradScalarScsElemAlg::execute_element(
   const stk::mesh::Selector& selector)
 {
+  using Element = typename Traits::Scs;
+
   // Update the NGP mesh.
   stk::mesh::NgpMesh& ngpMesh =
     stk::mesh::get_updated_ngp_mesh(bulk_);
@@ -279,11 +265,5 @@ ComputeNodalGradScalarScsElemAlg::execute_element(
         bucketId);
     });
 }
-
-// Explicit template instantiations.
-template void
-ComputeNodalGradScalarScsElemAlg::execute_element<
-  cvfem::Tet4SCSElement>(
-    const stk::mesh::Selector& selector);
 
 } // namespace mare

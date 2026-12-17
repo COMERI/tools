@@ -24,6 +24,7 @@
 #include <stk_mesh/base/Entity.hpp>
 #include <stk_mesh/base/Field.hpp>
 #include <stk_mesh/base/NgpTypes.hpp>
+#include <stk_mesh/base/Types.hpp>
 #include <stk_mesh/base/Selector.hpp>
 
 #include <set>
@@ -36,8 +37,9 @@
 // that another processor owns. Tpetra holds the storage, and the mapping from
 // a mesh node to its row is kept here, so algorithms only deal with nodes.
 //
-// Call order: register_nodes(), add_connection() for every matrix entry (the
-// algorithms do this in initialize_connectivity()), finalize(), then for each
+// Call order: register_nodes(), the graph builders or add_connection() for
+// every matrix entry (the algorithms do this in initialize_connectivity()),
+// finalize(), then for each
 // assembly zero(), sum_into() from device kernels through device_handle(), and
 // load_complete(). solve() follows load_complete().
 //
@@ -86,6 +88,14 @@ public:
   void add_connection(
     stk::mesh::Entity rowNode,
     stk::mesh::Entity columnNode);
+
+  // Host: every node of each locally owned element of the parts connects to
+  // every node of that element.
+  void build_elem_to_node_graph(const stk::mesh::PartVector& parts);
+
+  // Host: for each locally owned face of the parts, every node of the face's
+  // element connects to every node of that element.
+  void build_face_elem_to_node_graph(const stk::mesh::PartVector& parts);
 
   // Host: build the maps, graph, matrix and vectors. No connections can be
   // added afterwards.
@@ -199,6 +209,9 @@ public:
   }
 
 private:
+
+  // Every node of the list connects to every node of the list.
+  void connect_all(const stk::mesh::Entity* nodes, const unsigned numNodes);
 
   stk::mesh::BulkData& bulk_;
 

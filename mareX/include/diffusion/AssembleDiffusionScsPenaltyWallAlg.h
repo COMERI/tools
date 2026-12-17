@@ -9,12 +9,12 @@
 #define ASSEMBLE_DIFFUSION_SCS_PENALTY_WALL_ALG_H
 
 #include "algorithm/SolverAlgorithm.h"
+#include "algorithm/TopologyDispatch.h"
 
 #include <stk_mesh/base/BulkData.hpp>
 #include <stk_mesh/base/Field.hpp>
 #include <stk_mesh/base/Part.hpp>
 #include <stk_mesh/base/Selector.hpp>
-#include <stk_topology/topology.hpp>
 
 namespace mare{
 
@@ -28,9 +28,10 @@ class LinearSystem;
 // gradient at the point, T_bip and k are interpolated from the face nodes, and
 // lambda = penaltyFactor * k / L with 1/L = sum_faceNodes dN/dx_j A_j / |A|.
 // The wall temperature is a face-rank field with one component per face
-// integration point. The parts share one face:element topology pair, taken
-// from the first part; an unsupported pair throws on construction.
-class AssembleDiffusionScsPenaltyWallAlg : public SolverAlgorithm
+// integration point. The parts share one face:element topology pair, checked
+// by the topology dispatch.
+class AssembleDiffusionScsPenaltyWallAlg
+  : public TopologyDispatch<AssembleDiffusionScsPenaltyWallAlg, SolverAlgorithm>
 {
 public:
 
@@ -51,16 +52,11 @@ public:
   void execute() override;
 
   // Public because it launches a device lambda (nvcc requirement).
-  // FaceElement and Element are the face and element classes of the pair.
-  template <typename FaceElement, typename Element>
-  void execute_face(
+  template <typename FaceTraits, typename ElemTraits>
+  void execute_face_element(
     const stk::mesh::Selector& selector);
 
 private:
-
-  stk::topology faceTopo_;
-
-  stk::topology elemTopo_;
 
   stk::mesh::Field<double>& coordinates_;
 

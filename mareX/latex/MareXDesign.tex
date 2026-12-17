@@ -1,0 +1,1225 @@
+\documentclass[11pt]{article}
+
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{geometry}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{microtype}
+
+\geometry{margin=1in}
+
+\setlength{\emergencystretch}{3em}
+
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,breaklines=true}
+
+\title{MareX Design}
+\author{}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\tableofcontents
+
+\section{Purpose and Premise}
+
+MareX is a device-resident (Kokkos/NGP) control-volume finite-element
+(CVFEM) prototype on the Sierra Toolkit (STK) and Trilinos/Tpetra.  It is
+the place where the GPU design for Mare-Nalu is worked out, so names and
+structure follow Mare-Nalu wherever that does not cost clarity.  This
+document covers the whole code: field synchronization and topology
+dispatch (Sections~\ref{sec:sync} and~\ref{sec:dispatch}), the execution
+model and element classes (Sections~\ref{sec:exec}
+and~\ref{sec:elements}), the field algorithms and their driver
+(Sections~\ref{sec:fielddriver}--\ref{sec:scs}), the linear system
+(Section~\ref{sec:linsys}) and the first physics, steady heat conduction
+(Section~\ref{sec:heat}).
+
+The premise is \emph{device residency}.  Fields are written on the
+device; data the host must produce (coordinates, the node-to-row ids) is
+synced to the device explicitly, once, right after it is written.
+Algorithms, assembly, the solve, the copy of the solution back to the mesh
+and the field update all run on the device.  Only output returns to the
+host.
+
+\textbf{The one exception is linear-system construction.}  Choosing rows,
+collecting the matrix graph, sizing it and building the Tpetra objects run
+on the host, once per connectivity.  This is deliberate: Tpetra's
+\texttt{FECrsGraph} can only be filled from the host, and the cost is paid
+once while every assembly and solve afterwards runs on the device.
+Section~\ref{sec:hostbuild} gives the reasons, the measured cost and the
+way to move it to the device if it ever matters.
+
+The design separates three responsibilities:
+\begin{enumerate}
+\item the algorithm, which manages mesh parts and orchestrates a
+calculation;
+\item the CVFEM element class, which provides element-specific
+operations; and
+\item the Kokkos execution model, which maps mesh buckets to Kokkos
+teams and elements to team threads.
+\end{enumerate}
+
+\section{Field Synchronization}
+\label{sec:sync}
+
+\paragraph{Access tags.}
+Fields are accessed through STK's \texttt{data<Tag, Space>()}; the tag
+states the intent and STK acts on it:
+\begin{itemize}
+\item \texttt{ReadOnly}: copy from the other space if that space is marked
+modified; mark nothing;
+\item \texttt{ReadWrite}: copy if needed, then mark the requested space
+modified;
+\item \texttt{OverwriteAll}: no copy; mark the requested space modified.
+\end{itemize}
+\texttt{sync\_to\_device()} and \texttt{sync\_to\_host()} copy only when the
+other space is marked modified; a host \texttt{ReadWrite} marks the host
+modified and is therefore what makes a later device copy necessary.
+
+\paragraph{Rules.}
+The design premise is \emph{device residency}: every algorithm runs on the
+device and only checks and output return to the host.  MareX follows four
+rules.
+\begin{enumerate}
+\item \emph{Fields are written on the device}, with
+\texttt{data<OverwriteAll|ReadWrite, DeviceSpace>()},
+\texttt{field\_fill<DeviceSpace>}, NGP field BLAS or
+\texttt{parallel\_sum<DeviceSpace>}.  Fields receive no initial value in
+\texttt{put\_field\_on\_mesh}, which is a host write at populate; they are
+filled on the device after populate.
+\item \emph{Data the host must produce gets an explicit
+\texttt{sync\_to\_device()} immediately after the host write.}  There are
+two such cases: the coordinates, written by the mesh reader and synced
+after \texttt{populate\_bulk\_data()}, and the linear system's node-to-row
+ids, written on the host in \texttt{LinearSystem::finalize()}.
+\item \emph{Device-written data gets an explicit \texttt{sync\_to\_host()}
+before any host read}, such as an error check or Exodus output.  Host loops
+are allowed only after that final sync (test diagnostics, output), never
+between device steps; checks inside the solution path, such as residual
+norms, are device reductions.
+\item \emph{All access goes through \texttt{data<Tag, Space>()}, with the
+space named and the tag matching the use}: \texttt{ReadOnly} to read,
+\texttt{ReadWrite} to accumulate or to write some values,
+\texttt{OverwriteAll} to set every value.
+\end{enumerate}
+
+\paragraph{Comment convention.}
+Every explicit sync states where the data was written and that STK would
+also have copied it, naming the access that would have done so:
+\begin{lstlisting}
+// Coordinates are written on the host by the mesh reader; explicit sync to
+// the device (data<>() would also copy them on first device access).
+coordinates->sync_to_device();
+\end{lstlisting}
+
+\paragraph{Rationale.}
+\begin{itemize}
+\item \emph{Correctness comes from STK.}  Rule~4 keeps STK's automatic
+synchronization: a \texttt{ReadOnly} or \texttt{ReadWrite} access copies
+the data if the other space is newer.  A missing explicit sync therefore
+never gives a wrong answer; the explicit syncs are not required for
+correctness.
+\item \emph{The explicit syncs keep the developer deliberate.}  They make
+every developer ask where a field was last written and where it is needed,
+rather than relying on STK to cover the answer.  That habit is what
+matters where STK does not synchronize: the \texttt{Unsynchronized} tags,
+data handed to other libraries (Tpetra), and transfers placed deliberately
+for performance.
+\item \emph{They document the transfers.}  Each one marks the point at
+which host-produced data crosses to the device, so a reader sees where
+transfers happen and what they cost without working out which
+\texttt{data<>()} call would copy first.
+\item \emph{They cost nothing when redundant.}  \texttt{sync\_to\_device()}
+copies only if the host is marked modified, so an explicit sync never adds
+a transfer that the access would not have made.
+\item \emph{Rule~1 keeps rule~2 rare.}  Because almost every field is
+written on the device, only two places need an explicit sync.
+\item \emph{Placement matters.}  A sync placed before
+\texttt{populate\_bulk\_data()} copies nothing, and STK's automatic copy
+hides the mistake; the sync of host-produced data belongs immediately
+after the host write.
+\end{itemize}
+
+A field's host and device data objects must not be alive at the same
+time.  Each is acquired immediately before use and goes out of scope
+when the launch is complete.
+
+\section{Topology Dispatch}\label{sec:dispatch}
+
+Every algorithm, field or solver, reaches its kernels through one shared
+layer, \texttt{TopologyDispatch} (\texttt{algorithm/TopologyDispatch.h}),
+the only place that lists the supported topologies.  An algorithm is one
+of three kinds:
+
+\begin{center}
+\begin{tabular}{llll}
+\toprule
+Kind & \texttt{execute()} & Launcher & Today \\
+\midrule
+element & \texttt{dispatch\_element()} & \texttt{execute\_element<T>} & Tet4 \\
+face & \texttt{dispatch\_face()} & \texttt{execute\_face<T>} & Tri3 \\
+face:element & \texttt{dispatch\_face\_element()} &
+\texttt{execute\_face\_element<F, E>} & Tri3:Tet4 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The classes:
+\begin{lstlisting}
+Algorithm(bulk, part)          // execute(), bulk_, partVec_
+SolverAlgorithm : Algorithm    // + linsys_, initialize_connectivity()
+template <typename Derived, typename Base = Algorithm>
+class TopologyDispatch : public Base;   // dispatch_element/face/face_element
+
+class ComputeNodalGradScalarScsElemAlg      // field algorithm
+  : public TopologyDispatch<ComputeNodalGradScalarScsElemAlg>;
+class AssembleDiffusionScsElemAlg           // solver algorithm
+  : public TopologyDispatch<AssembleDiffusionScsElemAlg, SolverAlgorithm>;
+\end{lstlisting}
+
+\paragraph{Dispatch.}  An algorithm's \texttt{execute()} is one
+\texttt{dispatch\_*()} call.  For each supported topology the dispatch
+builds the selector (locally owned, the algorithm's parts, the topology's
+root part), skips it when this processor has no such entities, and calls
+the algorithm's launcher.  A face:element algorithm takes its pair from
+its parts (\texttt{make\_algorithm\_key}, sideblocks only); all its parts
+must share one pair.  On the first call the dispatch throws if an entity of
+the parts has an unsupported topology or if the parts mix pairs.
+
+\paragraph{Traits.}  The element classes of each topology are named in
+\texttt{element/TopologyTraits.h}: \texttt{Tet4Traits::Scs}
+(\texttt{Tet4SCSElement}), \texttt{Tet4Traits::Scv}
+(\texttt{Tet4SCVElement}), \texttt{Tri3Traits::Scs}
+(\texttt{Tri3SCSElement}).  One topology has different classes for SCS and
+SCV algorithms, so the dispatch passes traits and each launcher picks its
+class:
+\begin{lstlisting}
+template <typename Traits>
+void execute_element(const Selector& s) {
+  using Element = typename Traits::Scs;
+  ...
+}
+\end{lstlisting}
+
+\paragraph{Why CRTP.}  A virtual function cannot be a template, so the
+base cannot reach a templated launcher through a virtual call.  With the
+derived class as a template argument (the Curiously Recurring Template
+Pattern), the base calls
+\texttt{derived().execute\_element<Traits>(selector)} directly.
+\texttt{Algorithm} stays a plain base class because the drivers hold
+\texttt{unique\_ptr<Algorithm>} for many algorithm types.  Launchers are
+public: nvcc does not allow an extended lambda in a private or protected
+member function.
+
+\paragraph{Connectivity.}  A solver algorithm also chooses its stencil in
+\texttt{initialize\_connectivity()}, usually with one call to a graph
+builder of the \texttt{LinearSystem}, which takes only the parts:
+\begin{lstlisting}
+build_elem_to_node_graph(partVec_);
+build_face_elem_to_node_graph(partVec_);
+\end{lstlisting}
+
+\paragraph{Extending.}  A new algorithm derives from
+\texttt{TopologyDispatch}, calls one \texttt{dispatch\_*()} and provides the
+matching launcher; no dispatch code changes.  A new topology needs its
+element classes, one traits struct and one entry in the dispatch; no
+algorithm changes.  Each algorithm compiles one kernel per supported
+topology whether or not the mesh contains it; launches for topologies
+absent from the mesh are skipped.
+
+\section{Execution Model}\label{sec:exec}
+
+\subsection{Bucket-Based Kokkos Execution}
+
+A launcher obtains the bucket ids of the selected entities,
+
+\begin{lstlisting}
+stk::NgpVector<unsigned> bucketIds =
+  ngpMesh.get_bucket_ids(stk::topology::ELEM_RANK, selector);
+\end{lstlisting}
+
+and launches one \texttt{TeamPolicy} over all of them:
+\begin{gather*}
+\boxed{\text{one Kokkos team} = \text{one mesh bucket}}\\
+\text{TeamPolicy}\rightarrow\text{bucket}\rightarrow
+\text{TeamThreadRange}\rightarrow\text{element or face}.
+\end{gather*}
+This avoids a host loop over buckets with a kernel launch per bucket.
+
+\subsection{Element Scratch Storage}
+
+Each element class exposes independent scratch sizes, for example for
+\texttt{Tet4SCVElement}
+\begin{lstlisting}
+coordinates_scratch_size()  dndx_scratch_size()  scv_volume_scratch_size()
+\end{lstlisting}
+and there is intentionally no aggregate \texttt{scratch\_size()}.  The SCV
+gradient needs all three,
+$
+S = S_{\mathrm{coordinates}} + S_{\mathrm{dndx}} + S_{\mathrm{scv}},
+$
+while the dual-nodal-volume algorithm allocates only
+$S_{\mathrm{coordinates}} + S_{\mathrm{scv}}$.  Scratch is per thread and
+is mapped once per thread, then reused for every element that thread
+processes; the scratch pointer is advanced only when another view
+follows.
+
+\subsection{Ownership}
+
+Only locally owned elements and faces contribute, in field and solver
+algorithms alike.  A locally owned entity
+can contribute to a shared node, and the parallel sum then combines the
+contributions of all ranks; selecting ghosted entities as well would count
+them twice.
+
+\section{Element Classes}\label{sec:elements}
+
+\subsection{Tet4 SCV}
+
+Element operations live in the element class; SCV and SCS classes are
+separate.  \texttt{Tet4SCVElement} provides
+
+\begin{itemize}
+\item \texttt{grad\_op(coordinates, dndx)}: shape-function derivatives at
+the SCV integration points;
+\item \texttt{determinant(coordinates, scvVolume)}: SCV volumes;
+\item \texttt{ip\_node(ip)}: the node that owns SCV integration point
+\texttt{ip};
+\item \texttt{shape\_fcn(shapeFcn)} and \texttt{ip\_location(ip, dim)}:
+shape functions at the reference SCV points; and
+\item the view types \texttt{CoordinatesView}, \texttt{DndxView},
+\texttt{ScvVolumeView} and \texttt{ShapeFcnView}.
+\end{itemize}
+
+All operations are \texttt{KOKKOS\_FUNCTION}s, with tables held in local
+arrays so that they are callable on the device.  Algorithms contain no
+Tet4- or Hex8-specific geometry.
+
+\subsection{Tet4 SCS}
+
+Six SCS integration points, one per element edge, each on the
+quadrilateral facet joining the edge midpoint, two face centroids and the
+element centroid.  The class provides \texttt{determinant} (area vectors),
+\texttt{shape\_fcn} (shape functions at the reference SCS points),
+\texttt{lrscv(ip, 0|1)} and \texttt{grad\_op} (used by the linear-system
+algorithms).
+
+\subsection{Tri3 SCS}
+
+The boundary face is divided into three sub-faces, one per node, each the
+quadrilateral joining the node, its two edge midpoints and the face
+centroid.  Each has one integration point and one third of the face's
+outward area vector.  The class provides \texttt{determinant},
+\texttt{shape\_fcn} and \texttt{ip\_node}.  It operates on the face's own
+nodes; it does not need its parent element.
+
+\subsection{Face operations}\label{sec:faceops}
+
+A face:element algorithm needs the element seen from a boundary face.
+The element class supplies these face operations,
+all evaluated through the isoparametric map so that Hex8 and Wedge6 can
+follow (no shortcut relies on the constant Tet4 gradient):
+\begin{itemize}
+\item \texttt{side\_node\_ordinal(face, faceNode)} (the STK side table);
+\item \texttt{face\_ip\_node<F>(face, ip)}: the element node nearest a
+face integration point;
+\item \texttt{face\_ip\_locations<F>(face, loc)}: the face integration
+points mapped into the element's reference coordinates;
+\item \texttt{shape\_fcn\_derivatives}, \texttt{grad\_op\_at}: the
+Jacobian and its inverse at an arbitrary point;
+\item \texttt{face\_grad\_op<F>(face, coords, dndx)}: element shape
+function gradients at every face integration point;
+\item \texttt{face\_dndx\_scratch\_size<F>()}, \texttt{node\_location}.
+\end{itemize}
+Face nodes are assumed to be in element side order (permutation 0), as
+Mare-Nalu assumes; this was verified on the test mesh.
+
+\section{Field Algorithms and the AlgorithmDriver}\label{sec:fielddriver}
+
+\subsection{Responsibilities}
+
+An \texttt{AlgorithmDriver} owns every algorithm that accumulates into one
+nodal field and is constructed with that field.  \texttt{execute()} is
+
+\begin{lstlisting}
+pre_work();                          // zero the field
+for (auto& entry : algMap_)          // in AlgorithmType order
+  entry.second->execute();           // accumulate only
+post_work();                         // sum across shared nodes
+\end{lstlisting}
+
+with defaults
+\begin{lstlisting}
+pre_work():  field_fill<DeviceSpace>(0.0, field_, selectField(field_));
+post_work(): parallel_sum<DeviceSpace>(bulk_, {&field_});
+\end{lstlisting}
+
+The algorithms only accumulate, so their order does not matter, and none
+of them zeroes or communicates the field.  The zeroing selector is every
+node where the field is defined, not only locally owned nodes, because
+locally owned elements contribute to shared nodes.  Both steps run on the
+device; the result stays there and is synchronized to the host only for
+output.  A derived driver overrides \texttt{pre\_work} or
+\texttt{post\_work} when a field needs more (for example a normalization
+after the sum); \texttt{ComputeNodalGradScalarDriver} and
+\texttt{ComputeNodalVolumeDriver} use the defaults.
+
+\subsection{Algorithm registration}
+
+The driver holds
+\texttt{std::map<AlgorithmType, std::unique\_ptr<Algorithm>>} and one
+template:
+
+\begin{lstlisting}
+template <typename Alg, typename... Args>
+void add_algorithm(AlgorithmType type, stk::mesh::Part* part, Args&&... args);
+\end{lstlisting}
+
+The first call for a type constructs \texttt{Alg(bulk, part, args...)};
+later calls for that type only add the part to the existing algorithm's
+\texttt{partVec\_}, and their arguments are not used.  One algorithm
+object therefore serves every part of its type, and execution selects the
+union of its parts.  A later call with a different algorithm class on an existing key is not
+rejected: its part is added to the existing algorithm and the new term is
+never assembled.  \texttt{AlgorithmType} is currently
+\texttt{INTERIOR} or \texttt{WALL}.
+
+\subsection{Use in the application}
+
+\begin{lstlisting}
+ComputeNodalGradScalarDriver gradScsDriver(bulk, gradT);
+
+gradScsDriver.add_algorithm<ComputeNodalGradScalarScsElemAlg>(
+  INTERIOR, interiorPart, *coordinates, dualNodalVolume, temperature, gradT);
+
+for (name : {"surface_1", ..., "surface_6"})
+  gradScsDriver.add_algorithm<ComputeNodalGradScalarScsBoundaryAlg>(
+    WALL, surface(name), *coordinates, dualNodalVolume, temperature, gradT);
+
+gradScsDriver.execute();
+\end{lstlisting}
+
+The first surface constructs the \texttt{WALL} algorithm; the remaining
+surfaces add their parts.  The dual nodal volume is computed beforehand
+by a \texttt{ComputeNodalVolumeDriver} holding
+\texttt{ComputeNodalVolumeScvElemAlg}.
+
+\subsection{Relation to the solver driver}
+
+The linear-system counterpart, \texttt{SolverAlgDriver}
+(Section~\ref{sec:solverdriver}), uses the same construct-or-add-part
+pattern but keys its algorithms by \texttt{AlgorithmKey}
+$\{\text{type}, \text{face topology}, \text{element topology}\}$, so that
+each algorithm handles exactly one face:element pair (Tri3:Tet4, and
+later Tri3:Wedge6 and Quad4:Wedge6).  The \texttt{AlgorithmDriver} is
+still keyed by type alone.  The boundary gradient needs only the face, so
+a single face topology is all it requires at present, but in a
+mixed-topology mesh one \texttt{WALL} algorithm would receive Tri3 and
+Quad4 faces, which \texttt{dispatch\_face()} handles once Quad4 is in
+its list.  Moving the
+\texttt{AlgorithmDriver} to \texttt{AlgorithmKey}, with registration over
+sideblocks rather than surface supersets, is an open item.
+
+\section{Nodal Gradient, SCV Form}\label{sec:scv}
+
+\texttt{ComputeNodalGradScalarScvElemAlg} computes the nodal gradient of a
+scalar $\phi$ from sub-control-volume (SCV) integration, and
+\texttt{ComputeNodalVolumeScvElemAlg} the dual nodal volume it depends
+on.  Both are element algorithms (\texttt{INTERIOR}) using the
+\texttt{Tet4SCVElement}.
+
+\subsection{Discrete Operator}
+
+For node $i$ with dual (control) volume $V_i$, the SCV gradient is the
+volume average of the element gradient over the sub-control volumes that
+belong to node $i$:
+\begin{equation}
+\nabla\phi_i
+=
+\frac{1}{V_i}
+\sum_{e \ni i}
+\sum_{s \in \mathrm{scv}(e,i)}
+\left(
+\sum_{j \in e}
+\frac{\partial N_j}{\partial x_k}\Big|_{s}\,\phi_j
+\right)
+V_s,
+\qquad
+V_i = \sum_{e \ni i}\sum_{s \in \mathrm{scv}(e,i)} V_s .
+\end{equation}
+The algorithm divides by $V_i$ in-line: each element contribution is
+weighted by $V_s/V_i$ before it is accumulated, so no normalization step
+follows the parallel sum.
+
+\paragraph{Integrated variant.}
+If a unity field is passed in place of the dual nodal volume, the same
+algorithm returns the integrated gradient
+$\int_{V_i}\nabla\phi\,dV$.  The application (\texttt{main.cpp}) selects
+this with its \texttt{scvInt} argument.
+
+\paragraph{Dual nodal volume.}
+$V_i$ is computed by \texttt{ComputeNodalVolumeScvElemAlg}, which sums
+the SCV volumes $V_s$ to their owning nodes with the same execution
+pattern.
+
+\subsection{Algorithm Object}
+
+One \texttt{ComputeNodalGradScalarScvElemAlg} object represents the
+calculation for all of its parts.  It holds references to
+
+\begin{itemize}
+\item \texttt{coordinates} (read only);
+\item \texttt{dualNodalVolume} (read only; or a unity field);
+\item \texttt{scalarQ}, the scalar $\phi$ (read only); and
+\item \texttt{gradScalarQ}, the nodal gradient (accumulated).
+\end{itemize}
+
+All parts the algorithm applies to are held in the single
+\texttt{partVec\_} inherited from \texttt{Algorithm}.  Registering the
+algorithm for another part appends that part; multiple element parts do
+not need multiple algorithm objects.
+
+\subsection{Element Calculation}
+
+For each element:
+
+\begin{enumerate}
+\item obtain the element's nodes;
+\item gather coordinates, $1/V_i$ and $\phi$ at the nodes;
+\item compute \texttt{dndx} (\texttt{grad\_op}) and SCV volumes
+(\texttt{determinant});
+\item at each SCV point, form $\nabla\phi$ and add
+$\nabla\phi\,V_s/V_i$ to the local gradient of its node
+(\texttt{ip\_node});
+\item add the local gradient to the nodal field with
+\texttt{Kokkos::atomic\_add}.
+\end{enumerate}
+
+Elements are processed concurrently, so the nodal accumulation is
+atomic; the element first forms its local contribution so that the
+atomics stay outside the integration-point loop.
+
+\subsection{Execution structure}
+
+\begin{lstlisting}
+driver.execute()
+|
++-- pre_work: zero gradScalarQ on device
+|
++-- algorithm.execute()
+|     +-- dispatch_element(): locally owned Tet4 of the parts
+|     +-- execute_element<Tet4Traits>()   (Element = Tet4Traits::Scv)
+|            +-- bucket ids; one team per bucket
+|            +-- TeamThreadRange over elements
+|            +-- grad_op, determinant, ip_node
+|            +-- atomic nodal accumulation (weighted by 1/V_i)
+|
++-- post_work: parallel_sum on device
+\end{lstlisting}
+
+\subsection{Verification}
+
+The unit tests impose a linear field $\phi = a + \mathbf{b}\cdot\mathbf{x}$
+on the Tet4 cube and compare the nodal gradient with $\mathbf{b}$ to a
+tolerance of $10^{-10}$ (\texttt{ComputeGradTemperatureElemTest}), and the
+total dual volume with the domain volume
+(\texttt{ComputeNodalVolumeElemTest}).
+
+\section{Nodal Gradient, SCS Form}\label{sec:scs}
+
+The Green--Gauss nodal gradient of $\phi$ from sub-control-surface (SCS)
+integration has two contributing algorithms:
+\begin{itemize}
+\item \texttt{ComputeNodalGradScalarScsElemAlg} (\texttt{INTERIOR}, an
+element algorithm): the interior SCS fluxes of each element; and
+\item \texttt{ComputeNodalGradScalarScsBoundaryAlg} (\texttt{WALL}, a
+face algorithm): the boundary-face closure of the control volumes that
+touch the domain boundary.
+\end{itemize}
+
+\subsection{Discrete Operator}
+
+By the divergence theorem, the volume-averaged gradient over the control
+volume $V_i$ of node $i$ is
+\begin{equation}
+\nabla\phi_i
+= \frac{1}{V_i}\int_{V_i}\nabla\phi\,dV
+= \frac{1}{V_i}\oint_{\partial V_i}\phi\,\mathbf{n}\,dS .
+\end{equation}
+The control-volume boundary $\partial V_i$ consists of interior
+sub-control surfaces, shared with neighbouring control volumes, and, for
+boundary nodes, the part of the domain boundary that belongs to node $i$.
+With one integration point per sub-surface,
+\begin{equation}
+\nabla\phi_i
+=
+\frac{1}{V_i}
+\left[
+\sum_{e\ni i}\sum_{\mathrm{ip}\in\mathrm{scs}(e,i)}
+\pm\,\phi_{\mathrm{ip}}\,\mathbf{A}_{\mathrm{ip}}
++
+\sum_{f\ni i}\sum_{\mathrm{bip}\in\mathrm{scs}(f,i)}
+\phi_{\mathrm{bip}}\,\mathbf{A}_{\mathrm{bip}}
+\right],
+\qquad
+\phi_{\mathrm{ip}} = \sum_{c} N_c(\mathbf{x}_{\mathrm{ip}})\,\phi_c .
+\label{eq:gg}
+\end{equation}
+
+\paragraph{Interior term.}
+Each SCS integration point separates a left node $L$ and a right node
+$R$ (\texttt{lrscv}), and its area vector $\mathbf{A}_{\mathrm{ip}}$
+points from $L$ to $R$.  The flux $\phi_{\mathrm{ip}}\mathbf{A}_{\mathrm{ip}}$
+leaves $V_L$ and enters $V_R$:
+\[
+\nabla\phi_L \mathrel{+}= \phi_{\mathrm{ip}}\mathbf{A}_{\mathrm{ip}}/V_L,
+\qquad
+\nabla\phi_R \mathrel{-}= \phi_{\mathrm{ip}}\mathbf{A}_{\mathrm{ip}}/V_R .
+\]
+
+\paragraph{Boundary term.}
+On a boundary face, each integration point belongs to the single face
+node that owns its sub-face (\texttt{ip\_node}), and its area vector
+points out of the domain:
+\[
+\nabla\phi_{n} \mathrel{+}= \phi_{\mathrm{bip}}\mathbf{A}_{\mathrm{bip}}/V_{n},
+\qquad n = \texttt{ip\_node}(\mathrm{bip}) .
+\]
+Without this term the control volumes of boundary nodes are not closed
+and their gradient is wrong; with it, \eqref{eq:gg} reproduces the
+gradient of a linear field exactly.
+
+\paragraph{Normalization.}
+Both algorithms weight each contribution by $1/V_i$ in-line, so no step
+follows the parallel sum.  The dual nodal volume $V_i$ comes from
+\texttt{ComputeNodalVolumeScvElemAlg}.  As for the SCV
+form, passing a unity field in place of $V_i$ returns the integrated
+gradient $\int_{V_i}\nabla\phi\,dV$.
+
+\subsection{Algorithms}
+
+\paragraph{Interior.}
+\texttt{ComputeNodalGradScalarScsElemAlg::execute()} calls
+\texttt{dispatch\_element()}, which selects the locally owned elements of
+its parts for each supported topology and calls
+\texttt{execute\_element<Tet4Traits>}; the launcher uses
+\texttt{Tet4Traits::Scs}, the \texttt{Tet4SCSElement}.  Per element it gathers
+coordinates, $1/V_i$ and $\phi$, calls \texttt{determinant}, accumulates
+the interior term into a local array and adds that array to the nodal
+field with \texttt{Kokkos::atomic\_add}.  The SCS shape functions do not
+depend on the element and are filled once per thread.
+
+\paragraph{Boundary.}
+\texttt{ComputeNodalGradScalarScsBoundaryAlg::execute()} calls
+\texttt{dispatch\_face()}, which calls
+\texttt{execute\_face<Tri3Traits>} on the locally owned Tri3 faces of its
+parts.  The launch is over
+\texttt{FACE\_RANK} buckets; per face it gathers the face nodes' data,
+calls \texttt{determinant} and accumulates the boundary term atomically.
+
+
+\subsection{Execution structure}
+
+\begin{lstlisting}
+gradScsDriver.execute()
+|
++-- pre_work: zero gradScalarQ on device
+|
++-- INTERIOR: ComputeNodalGradScalarScsElemAlg
+|     +-- dispatch_element -> execute_element<Tet4Traits>: one team per bucket
+|     +-- determinant, shape_fcn, lrscv; +/- phi_ip A_ip / V
+|
++-- WALL: ComputeNodalGradScalarScsBoundaryAlg
+|     +-- dispatch_face -> execute_face<Tri3Traits>: one team per bucket
+|     +-- determinant, shape_fcn, ip_node; + phi_bip A_bip / V
+|
++-- post_work: parallel_sum on device
+\end{lstlisting}
+
+\subsection{Verification}
+
+\texttt{ComputeGradTemperatureScsElemTest} imposes a linear field on the
+Tet4 cube, runs the driver with both algorithms and compares the nodal
+gradient with the exact gradient at every locally owned node, boundary
+nodes included, to $10^{-10}$; the boundary nodes are correct only with
+the boundary closure.
+
+\section{Linear System}\label{sec:linsys}
+
+The linear-system layer has four parts: \texttt{LinearSystem} (rows,
+maps, Tpetra storage, device assembly, solve and copy-back), the
+\texttt{SolverAlgorithm} interface, the \texttt{SolverAlgDriver} with its
+\texttt{AlgorithmKey}, and the residual form used by every algorithm.
+
+\subsection{LinearSystem}
+
+\subsubsection{Rows}
+
+One row per mesh node (one degree of freedom per node at present).
+\texttt{register\_nodes(rowSelector)} chooses the nodes that get rows:
+\begin{itemize}
+\item locally owned nodes (\texttt{locally\_owned\_part()}), sorted by
+global id, first;
+\item then shared nodes owned by another rank, sorted by global id:
+\texttt{globally\_shared\_part()} \texttt{\& !locally\_owned\_part()}.
+\end{itemize}
+Ghosted (aura) nodes get no rows.  The row status of a node follows from
+these two selectors alone; Mare-Nalu's \texttt{getDofStatus} is
+deliberately not ported.  Periodic and non-conformal interfaces will be
+added later by widening the selectors.  The global id of a row is the STK
+node id.
+
+\subsubsection{Tpetra objects}
+
+Tpetra's finite-element classes are used in owned+shared mode:
+\begin{itemize}
+\item an owned map, and an owned+shared map whose first entries are the
+owned map (the shared rows follow), with an importer between them;
+\item \texttt{FECrsGraph}, filled once from the declared connections;
+\item \texttt{FECrsMatrix} on that graph;
+\item \texttt{FEMultiVector} (one column) for the right-hand side.
+\end{itemize}
+Consider a node $n$ owned by rank 0 and shared with rank 1.
+\begin{enumerate}
+\item \emph{Assembly (owned+shared state).}  Both ranks hold a row for
+$n$.  Rank 0 adds the contributions of its elements to its row $n$;
+rank 1 adds those of its elements to its own copy of row $n$.  Kernels
+write only local memory; there is no communication.
+\item \emph{\texttt{endAssembly} (in \texttt{load\_complete()}).}  Tpetra
+performs a \texttt{doExport} with \texttt{CombineMode ADD}: rank 1 sends
+its partial row $n$ (matrix entries and right-hand side) to rank 0, which
+adds it to its own.  Rank 0's row $n$ now holds the complete equation for
+$n$.
+\item \emph{Solve (owned state).}  The matrix and right-hand side switch
+to the owned map, so each rank holds only the rows it owns; rank 1's copy
+of row $n$ no longer takes part.  Belos and Ifpack2 see a distributed
+matrix in which every equation is stored once, on its owner.
+\end{enumerate}
+The owned state is not a separate copy: the owned map is the leading part
+of the owned+shared map, so the owned objects are the first rows of the
+same storage.  This is why \texttt{finalize()} orders owned rows first.
+The reverse path, from the owned solution back to shared nodes, is
+\texttt{copy\_tpetra\_to\_stk} (Section~\ref{sec:copyback}).
+
+\subsubsection{Node-to-row map on the device}
+
+A two-component integer nodal field (\texttt{linear\_system\_local\_ids})
+holds, for every row node, its row local id and its column local id on
+this rank.  It is filled on the host in \texttt{finalize()} and synced to
+the device.  A device kernel therefore turns element nodes into matrix
+indices by reading a field; no hash table or host lookup is involved.
+
+\subsubsection{Connectivity}
+
+Before \texttt{finalize()}, each algorithm's
+\texttt{initialize\_connectivity()} declares the entries it will write.
+The algorithm chooses the stencil, usually with one call to a graph
+builder of the \texttt{LinearSystem}, which owns the loops:
+\begin{lstlisting}
+build_elem_to_node_graph(parts);       // element nodes to element nodes
+build_face_elem_to_node_graph(parts);  // a face's element nodes, same
+\end{lstlisting}
+Both take the nodes from the buckets, so they do not depend on topology.
+An algorithm needing another stencil (for example a reduced one) calls
+\texttt{add\_connection(rowNode, columnNode)} directly; edge and node
+builders can be added as Mare-Nalu has them.  The \texttt{LinearSystem} keeps a
+set of column global ids per row, so repeated declarations are removed.
+\texttt{finalize()} builds the maps, sizes each row of the graph exactly
+(below), inserts the global indices and fills the graph, then builds the
+matrix, right-hand side and the local-id field.  No connection can be
+added afterwards.
+
+\subsubsection{Exact row lengths}
+
+\texttt{FECrsGraph} allocates each row once, so every row must be given
+its final length.  A shared row holds only its local columns.  An owned
+row on a processor boundary holds more: in \texttt{endAssembly} the
+shared copies on other ranks are exported (ADD) into it, in the same
+storage, since the owned graph is the leading part of the owned+shared
+graph.  Its length is the size of the \emph{union} of its own columns and
+those of every shared copy.  \texttt{finalize()} therefore
+\begin{enumerate}
+\item sends the column global ids of each shared row to the row's owner
+(\texttt{stk::CommSparse});
+\item on the owner, keeps the received columns that are not already in
+the row;
+\item passes the lengths (local columns plus the kept remote columns) to
+\texttt{FECrsGraph} as a \texttt{Kokkos::DualView} of one length per
+owned+shared row.
+\end{enumerate}
+Counts are not summed across ranks: two ranks that share an element both
+send the same columns, and only the union is correct.  A single maximum
+length for every row would also work, but it pads every row to the
+longest one (32 against a mean of 12 on the Tet4 test mesh), worse for
+Tet10 and Hex27 where corner and mid-edge nodes have very different
+stencils, and it is paid again at every rebuild when the connectivity
+changes.  Mare-Nalu computes the same exact lengths
+(\texttt{compute\_graph\_row\_lengths}).
+
+\subsubsection{Life cycle}
+
+\begin{lstlisting}
+register_nodes(rowSelector);       // host, once
+build_*_graph(parts) ...           // host, once (initialize_connectivity)
+finalize();                        // host, once
+// each assembly
+zero();                            // beginAssembly; set matrix and rhs to 0
+device_handle().sum_into(...)      // device kernels
+load_complete();                   // endAssembly: shared rows -> owners
+solve(x, "GMRES", "Jacobi", tol, maxIt, its);
+copy_tpetra_to_stk(x, field);      // device
+\end{lstlisting}
+
+\subsubsection{Where it runs}
+
+The host does the set-up, once per connectivity: \texttt{register\_nodes},
+the graph builders and \texttt{finalize} (rows, exact row lengths,
+graph, Tpetra objects), and the local-id field is filled there and synced
+to the device.  Every assembly and solve then runs on the device:
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Step & Execution \\
+\midrule
+\texttt{zero()}: \texttt{beginAssembly}, \texttt{setAllToScalar},
+\texttt{putScalar} & device values \\
+kernels: \texttt{device\_handle()}, \texttt{sum\_into} & device, atomic \\
+\texttt{load\_complete()}: \texttt{endAssembly} (ADD export) & device pack/unpack \\
+\texttt{solve()}: GMRES, Jacobi & device kernels \\
+\texttt{copy\_tpetra\_to\_stk}, \texttt{parallel\_sum} & device \\
+$T \mathrel{+}= \delta T$: \texttt{field\_axpy<DeviceSpace>} & device \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The matrix and vectors are never copied between host and device.  Two
+things reach the host, and both are inherent:
+\begin{itemize}
+\item \emph{MPI buffers.}  The Tpetra export and STK's
+\texttt{parallel\_sum} pack on the device; without GPU-aware MPI the
+packed boundary data is staged through host memory for the send and
+receive.
+\item \emph{Scalars.}  GMRES dot products and norms return to the host,
+where the small Hessenberg least-squares problem is solved.
+\end{itemize}
+That \texttt{setAllToScalar}, \texttt{putScalar} and the
+\texttt{fillComplete} inside \texttt{endAssembly} stay on the device is
+Tpetra's design but has not been observed: the Serial build cannot show
+a hidden host copy.  A CUDA/HIP build with Tpetra debug checks or a
+profiler is needed to confirm it.
+
+\subsubsection{Construction on the host}\label{sec:hostbuild}
+
+Graph construction is the one part of the linear system that does not
+run on the device, by choice.
+\begin{itemize}
+\item \emph{Tpetra.}  \texttt{FECrsGraph} takes maps and row lengths in
+its constructors and columns only through \texttt{insertGlobalIndices} or
+\texttt{insertLocalIndices}, which are host calls.  No constructor takes
+device arrays.
+\item \emph{Cost.}  Construction is $O(\text{nonzeros})$ host work once
+per connectivity; assembly and solve repeat every nonlinear iteration and
+time step.  On the heat-conduction test (Serial build) the graph build
+takes about a quarter of the time of the first assembly
+(Section~\ref{sec:heatverify}).
+\item \emph{GPU readiness.}  Correctness on a GPU does not require a
+device build: Tpetra copies the finished graph to the device once, and
+nothing returns to the host afterwards.
+\item \emph{Changing connectivity.}  Sliding interfaces, overset and
+adaptivity rebuild the system (as \texttt{reinitialize\_linear\_system}
+in Mare-Nalu), so the host cost returns at each change.  The test timer
+is there to measure whether it matters.
+\end{itemize}
+If it does, only the inside of \texttt{finalize()} changes: device
+kernels count, scan and fill each row's columns (sort and unique give the
+exact lengths), and a plain \texttt{CrsGraph} is built from device row
+offsets and column indices, with the owned/shared export handled
+explicitly as in Mare-Nalu.  The algorithms and kernels are unaffected.
+
+\subsubsection{Device assembly}
+
+\texttt{device\_handle()} returns a small struct, copied into the kernel,
+holding the device local matrix, the device right-hand-side view and the
+device local-id data.  Its one operation,
+\begin{lstlisting}
+sum_into<nodesPerElement>(nodes, lhs, rhs)  // lhs row-major, square
+\end{lstlisting}
+takes the node count as a template argument (the caller's
+\texttt{Element::nodesPerElement}), so its local-id scratch arrays are
+sized at compile time for any element; debug builds
+abort if \texttt{nodes.size()} differs.  It reads the row and column local ids of the nodes, adds each row of
+\texttt{lhs} with
+\begin{lstlisting}
+sumIntoValues(row, cols, n, vals, isSorted=false, atomic=true)
+\end{lstlisting}
+and adds \texttt{rhs} with \texttt{Kokkos::atomic\_add}.  Many threads
+may write the same row at once, so both are atomic.  In debug builds the
+kernel aborts if a column is not in the row's graph, which catches a
+missing connection.  The handle is valid between
+\texttt{zero()} and \texttt{load\_complete()}.
+
+\subsubsection{Solve}
+
+\texttt{solve(x, solverType, preconditionerType, tol, maxIt, its)} builds a
+Belos solver by name (e.g.\ \texttt{"GMRES"}) with an Ifpack2
+\texttt{RELAXATION} preconditioner of the given relaxation type (e.g.\
+\texttt{"Jacobi"}), applied on the right, and returns whether it
+converged.  \texttt{x} lives on the owned map.  The solver options are
+chosen by the caller (the test hard-codes them); a parameter-list input
+is future work.
+
+\subsubsection{Copy back to STK}\label{sec:copyback}
+
+\texttt{copy\_tpetra\_to\_stk(x, field)} is a device kernel over the row
+nodes: an owned node receives \texttt{x(row)}, a shared node receives
+zero, and \texttt{parallel\_sum<DeviceSpace>} then gives every shared node
+its owner's value.  STK's NGP \texttt{copy\_owned\_to\_shared} is not used
+because it routes the data through the host.
+
+\subsection{SolverAlgorithm}
+
+\begin{lstlisting}
+class SolverAlgorithm : public Algorithm {
+  SolverAlgorithm(bulk, part, linsys);
+  virtual void initialize_connectivity() = 0;   // declare entries
+  // execute() from Algorithm: assemble into linsys_
+};
+\end{lstlisting}
+
+A concrete solver algorithm derives through \texttt{TopologyDispatch}
+(Section~\ref{sec:dispatch}), so its \texttt{execute()} and
+\texttt{initialize\_connectivity()} are one line each:
+\begin{lstlisting}
+void execute() override { dispatch_element(); }
+void initialize_connectivity() override
+  { linsys_.build_elem_to_node_graph(partVec_); }
+\end{lstlisting}
+
+A solver algorithm declares its connections and assembles.  Algorithms
+accumulate only: they never zero or complete the linear system, so their
+order does not matter.  Per-part data (for example a wall temperature) is
+carried in fields, preferably on the face rank, as in Mare-Nalu, so one
+algorithm with a union of parts serves every part of its kind.
+
+\subsection{SolverAlgDriver and AlgorithmKey}\label{sec:solverdriver}
+
+\subsubsection{Keying}
+
+\begin{lstlisting}
+struct AlgorithmKey { AlgorithmType type; stk::topology faceTopo, elemTopo; };
+\end{lstlisting}
+
+\texttt{make\_algorithm\_key(meta, type, part)} forms the key from the
+part being registered:
+\begin{itemize}
+\item element block: $\{\text{type}, \text{none}, \text{block topology}\}$;
+\item sideblock: $\{\text{type}, \text{face topology}, \text{element
+topology}\}$, the element topology coming from \texttt{get\_elem\_topo}
+(a port of Mare-Nalu's), which requires every block touching the surface
+to share one topology;
+\item a surface superset with no single face topology throws: its
+sideblocks must be registered instead.
+\end{itemize}
+One algorithm exists per key.  An algorithm therefore always sees one
+face:element pair (Tri3:Tet4 today; Tri3:Wedge6 and Quad4:Wedge6 when
+wedges arrive), which is what Mare-Nalu achieves by naming its face:element
+algorithms \texttt{\ldots\_<faceTopo>\_<elemTopo>}.
+
+\subsubsection{Registration and execution}
+
+\begin{lstlisting}
+template <typename Alg, typename... Args>
+void add_algorithm(AlgorithmType type, Part* part, Args&&... args);
+\end{lstlisting}
+The first call for a key constructs \texttt{Alg(bulk, part, linsys,
+args...)}; later calls for that key only add the part.  A later call with a different algorithm class on an existing key is not
+rejected: its part is added to the existing algorithm and the new term is
+never assembled.
+A second PDE term on the same block, such as a time term next to
+diffusion, would be dropped this way (Section~\ref{sec:open}).
+
+\begin{lstlisting}
+initialize_connectivity():  every algorithm's connections; linsys.finalize()
+execute():                  linsys.zero(); every algorithm; linsys.load_complete()
+\end{lstlisting}
+
+\subsection{Residual Form}
+
+Every algorithm assembles, for its contribution to the flux balance,
+\[
+\text{lhs} = \frac{\partial\,\text{flux}}{\partial T},
+\qquad
+\text{rhs} = -\,\text{flux}(T^{\ast}),
+\]
+where $T^{\ast}$ is the current temperature.  The right-hand side is
+computed from the actual fluxes, not as $b - \text{lhs}\,T^{\ast}$, so
+that an approximate Jacobian (lagged properties, upwinding, a
+simplified penalty) still yields the true residual.  The system
+\[
+\text{lhs}\;\delta T = \text{rhs}
+\]
+is solved for the increment with $\delta T = 0$ as the initial guess, and
+\begin{lstlisting}
+linsys.copy_tpetra_to_stk(x, tTmp);
+field_axpy<DeviceSpace>(1.0, tTmp, temperature, selectField(temperature));
+\end{lstlisting}
+updates $T \leftarrow T^{\ast} + \delta T$ on the device.  For a linear
+problem one such step converges; a nonlinear problem repeats it
+(Picard or Newton) without any change to the algorithms.
+
+\section{Steady Heat Conduction}\label{sec:heat}
+
+Steady heat conduction is the first physics built on the linear system:
+two solver algorithms, an element algorithm for interior diffusion and a
+face:element algorithm for the wall temperature, solved with GMRES and
+Jacobi.
+
+Both algorithms assemble in residual form: lhs $=\partial(\text{flux})/
+\partial T$ and rhs $=-\text{flux}$ at the current temperature, computed
+from the actual fluxes.  The solve gives the increment $\delta T$, which is
+copied to the \texttt{tTmp} field and added to the temperature on the
+device.
+
+\subsection{Problem}
+
+\[
+-\nabla\cdot(k\nabla T) = 0 \ \text{in } \Omega,
+\qquad T = T_w \ \text{on walls},
+\qquad -k\nabla T\cdot\mathbf{n} = 0 \ \text{elsewhere}.
+\]
+Integrating over the control volume of node $i$ gives the CVFEM balance
+of outward fluxes
+$\sum_{\mathrm{scs}} -k\nabla T\cdot\mathbf{A} + \sum_{\mathrm{bip}}
+q_w = 0$.  Adiabatic boundaries contribute nothing and need no algorithm.
+
+\subsection{Interior diffusion: \texttt{AssembleDiffusionScsElemAlg}}
+
+Registered as \texttt{INTERIOR} on the element block; key
+$\{\texttt{INTERIOR}, \text{none}, \text{Tet4}\}$.  It derives from
+\texttt{TopologyDispatch} (Section~\ref{sec:dispatch}), so its two methods are
+one line each:
+\begin{lstlisting}
+execute():                  dispatch_element()
+initialize_connectivity():  linsys_.build_elem_to_node_graph(partVec_)
+\end{lstlisting}
+Per element: gather
+coordinates, $T$ and $k$; call \texttt{determinant} (area vectors) and
+\texttt{grad\_op} ($\partial N/\partial x$ at the SCS points); then, with
+\texttt{lhs} and \texttt{rhs} zeroed, one loop over the SCS integration
+points, as in Mare-Nalu's \texttt{ScalarDiffElemKernel}:
+\begin{lstlisting}
+il, ir = lrscv(ip);  kIp = sum_ic N(ip,ic) k_ic
+qDiff = 0
+for ic: lhsfacDiff = -kIp * dndx(ip,ic,j) A(ip,j)
+        qDiff     += lhsfacDiff * T_ic
+        lhs(il,ic) += lhsfacDiff;  lhs(ir,ic) -= lhsfacDiff
+rhs[il] -= qDiff;  rhs[ir] += qDiff
+\end{lstlisting}
+$\text{qDiff} = -k\nabla T\cdot\mathbf{A}$ is the flux leaving $L$ and
+entering $R$.  The element block is added to the system with
+\texttt{sum\_into<nodesPerElement>}.  The
+conductivity is a nodal field interpolated to each integration point.
+
+\subsection{Wall temperature: \texttt{AssembleDiffusionScsPenaltyWallAlg}}
+
+Registered as \texttt{WALL} on each sideblock of the wall surfaces; key
+$\{\texttt{WALL}, \text{Tri3}, \text{Tet4}\}$, so both walls share one
+algorithm.  \texttt{execute()} is \texttt{dispatch\_face\_element()},
+which checks the pair, and \texttt{initialize\_connectivity()} is
+\texttt{build\_face\_elem\_to\_node\_graph(partVec\_)}.  The specified temperature is a face-rank field
+(\texttt{wall\_temperature}, one value per face integration point), set
+per part after the mesh is read, so one algorithm serves walls at
+different temperatures.
+
+Per face: find the element and the face ordinal from the face-element
+connectivity; gather the element's coordinates and $T$; form the face
+area vectors (\texttt{Tri3SCSElement::determinant}) and the element
+gradients at the face integration points
+(\texttt{face\_grad\_op<Tri3SCSElement>}).  At each face integration
+point with nearest element node $n$:
+\[
+q_w = -k\,\frac{\partial T}{\partial x_j}A_j
+      + \lambda\,(T_{\mathrm{bip}} - T_{w,\mathrm{bip}})\,|\mathbf{A}|,
+\qquad
+\lambda = \sigma\,\frac{k}{L},
+\qquad
+\frac{1}{L} = \sum_{\text{face nodes } c}
+\frac{\partial N_c}{\partial x_j}\frac{A_j}{|\mathbf{A}|},
+\]
+with $\sigma = 2$ (Mare-Nalu's penalty factor), $k$ and $T_{\mathrm{bip}}$
+interpolated with the face shape functions, and the gradient term using
+all element nodes.  For a Tet4, $1/L = 1/h$, the inverse distance from
+the face to the opposite node; the expression itself is general.  The
+assembly is
+\begin{lstlisting}
+lhs(n, c)        -= k dndx(ip,c,j) A_j        for all element nodes c
+lhs(n, side(c))  += lambda|A| N_c(ip)         for face nodes c
+rhs[n]           -= q_w
+\end{lstlisting}
+This is Mare-Nalu's \texttt{ScalarFluxPenaltyElemKernel}.
+
+\subsection{Why the matrix is nonsymmetric}
+
+The wall term is the CVFEM counterpart of a Nitsche (interior-penalty)
+boundary condition in its incomplete form: consistency and penalty terms
+but no adjoint term.  In a Galerkin method the adjoint term
+$-\int k\nabla v\cdot\mathbf{n}\,(T - T_w)$ restores symmetry; in CVFEM
+the test functions are piecewise constant over control volumes, their
+gradient is zero, and the term vanishes.  The gradient row of node $n$
+reaches every element node while no transpose entry exists, so the
+matrix is nonsymmetric.  CVFEM diffusion on non-simplex elements is
+nonsymmetric in general, so GMRES is the default solver and nothing is
+lost by accepting this.
+
+\subsection{Fields}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Field & Rank, size & Role \\
+\midrule
+\texttt{temperature} & node, 1 & unknown; initial 300 \\
+\texttt{tTmp} & node, 1 & increment $\delta T$ from the solve \\
+\texttt{thermal\_conductivity} & node, 1 & $k$; initial 1 \\
+\texttt{wall\_temperature} & face, ips per face & $T_w$ per wall part \\
+\texttt{linear\_system\_local\_ids} & node, 2 (int) & row and column local ids \\
+\bottomrule
+\end{tabular}
+\end{center}
+A field has one initial value, not one per part, so
+\texttt{wall\_temperature} is set per part with
+\texttt{field\_fill<DeviceSpace>} after the mesh is populated.
+
+\subsection{Driver set-up}
+
+\begin{lstlisting}
+LinearSystem linsys(bulk, localIds, comm);
+linsys.register_nodes(selectField(localIds));
+
+SolverAlgDriver driver(bulk, linsys);
+driver.add_algorithm<AssembleDiffusionScsElemAlg>(
+  INTERIOR, &tet4Block, coordinates, temperature, conductivity);
+for (wall : {surface_1, surface_2})
+  for (sideBlock : wall->subsets())
+    driver.add_algorithm<AssembleDiffusionScsPenaltyWallAlg>(
+      WALL, sideBlock, coordinates, temperature, wallTemperature,
+      conductivity, penaltyFactor);
+
+driver.initialize_connectivity();     // graph, finalize
+driver.execute();                     // zero, assemble, load_complete
+linsys.solve(x, "GMRES", "Jacobi", 1e-12, 5000, its);
+linsys.copy_tpetra_to_stk(x, tTmp);
+field_axpy<DeviceSpace>(1.0, tTmp, temperature, selectField(temperature));
+\end{lstlisting}
+
+\subsection{Verification}\label{sec:heatverify}
+
+\texttt{HeatConductionSolveTest}: a Tet4 cube of half-width
+$L \approx \pi$, $T_w = 300$ on \texttt{surface\_1} ($z = L$) and $600$ on
+\texttt{surface\_2} ($z = -L$), adiabatic elsewhere, uniform $k = 1$,
+initial $T = 300$, RCB decomposition on read.  The exact solution is
+linear in $z$ and CVFEM reproduces linear fields exactly, so the discrete
+solution must match it to solver tolerance.  The test checks
+convergence, the maximum nodal error over owned and shared nodes, the
+linear residual, and the reduction of the reassembled residual after the
+update.
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+& 1 rank & 2 ranks \\
+\midrule
+GMRES iterations (Jacobi) & 107 & 107 \\
+$\max|T - T_{\mathrm{exact}}|$ & $1.38\times10^{-9}$ & $1.38\times10^{-9}$ \\
+linear relative residual & $9.64\times10^{-13}$ & $9.64\times10^{-13}$ \\
+$|R_0|$ & $2711.2$ & $2711.2$ \\
+$|R(T)|/|R_0|$ after update & $9.64\times10^{-13}$ & $9.64\times10^{-13}$ \\
+graph build on the host (s) & $0.037$ & $0.020$ \\
+first assembly (s) & $0.14$ & $0.075$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The test times the graph build and the first assembly, the maximum over
+ranks, on the Kokkos Serial build.  The graph build is the driver's
+\texttt{initialize\_connectivity}, which ends in
+\texttt{LinearSystem::finalize}.  The graph is built on the
+host once (Section~\ref{sec:hostbuild}); it costs about
+a quarter of one assembly, and every assembly and solve after it runs on
+the device.  The first assembly includes one-time device set-up, so later
+assemblies are cheaper and the ratio is a lower bound.  The graph has
+exact row lengths: 32312 nonzeros on one rank, split 18030 and 14282
+over two, each owned row allocated to its final size.
+
+The test writes \texttt{heat\_conduction\_solve.exo} for inspection.
+
+\section{Design Principles}
+
+\begin{enumerate}
+\item One algorithm object operates on multiple parts through a single
+\texttt{partVec\_}.  A second algorithm class registered for the same
+type is not rejected today: its part joins the first algorithm, which is
+an open item (a guard in \texttt{add\_algorithm}).
+\item Topology dispatch is shared (\texttt{TopologyDispatch}); supported
+topologies are listed once.
+\item One Kokkos team represents one bucket; elements are distributed
+with \texttt{TeamThreadRange}.
+\item Element operations are separated from algorithm orchestration;
+SCV and SCS element classes are distinct.
+\item Scratch requirements are exposed per operation.
+\item Access is declared explicitly through \texttt{data<Tag, Space>()},
+with the space named (Section~\ref{sec:sync}).
+\item Data is device resident; host access is for output only.  Linear
+system construction is the one deliberate exception.
+\item Drivers, not algorithms, zero the output and complete it (MPI sum,
+or \texttt{load\_complete} for the linear system), on the device.
+Algorithms only accumulate.
+\item Solver algorithms assemble in residual form and choose their own
+stencil.
+\item Kernel launchers are public (nvcc requirement).
+\end{enumerate}
+
+\section{Open Items}\label{sec:open}
+
+\begin{enumerate}
+\item \textbf{GPU.}  Nothing has yet been compiled or run with CUDA or
+HIP (the Trilinos build is Kokkos Serial).  Needed: a CUDA/HIP build with
+STK debug checks; FE Tpetra device writes are unverified on a GPU.
+\item \textbf{Several PDE terms per key.}  A second algorithm class
+registered on an existing key (a time term next to diffusion, or a second
+field algorithm of the same type) is silently added to the existing
+algorithm and never runs.  First step: a guard in \texttt{add\_algorithm}
+that throws when the algorithm on a key is not of the class being added.
+Then either one algorithm per term (the term in the key, or an
+\texttt{AlgorithmType} per term), simple but with a gather and a
+\texttt{sum\_into} per term; or, as in Mare-Nalu, one element solver
+algorithm per key holding a list of kernels (time, advection, diffusion,
+source) that share the gather and a single \texttt{sum\_into}, which
+gives fused assembly without writing every combination by hand.
+\item \textbf{AlgorithmDriver keying.}  Key the field
+\texttt{AlgorithmDriver} by \texttt{AlgorithmKey} and register sideblocks
+instead of surface supersets, as the \texttt{SolverAlgDriver} does.
+\item \textbf{Graph construction on the device.}  Only if the timer shows
+the host build matters with changing connectivity
+(Section~\ref{sec:hostbuild}).
+\item \textbf{Ghost nodes.}  $T \mathrel{+}= \delta T$ updates row nodes
+only; aura nodes need a ghost update before algorithms that read them.
+\item \textbf{Element coverage.}  Quad4 SCS, Hex8 and Wedge6 SCV/SCS
+element classes (with the shifted gradient option for hexes, as
+\texttt{shiftedGradOp\_} in Mare-Nalu), wall pairs Tri3:Wedge6,
+Quad4:Wedge6 and Quad4:Hex8, and a debug check of the face permutation.
+The SCV \texttt{grad\_op} uses the constant Tet4 gradient; a Hex8 class
+must evaluate it at each SCV point.
+\item \textbf{Variable conductivity.}  With uniform $k$ the heat
+conduction solution does not depend on $k$; a variable-$k$ exact solution
+is needed to test the conductivity path.
+\item \textbf{Solver input.}  Solver and preconditioner options from a
+parameter list rather than the caller.
+\end{enumerate}
+
+\end{document}

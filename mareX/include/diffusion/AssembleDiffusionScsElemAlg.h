@@ -9,6 +9,7 @@
 #define ASSEMBLE_DIFFUSION_SCS_ELEM_ALG_H
 
 #include "algorithm/SolverAlgorithm.h"
+#include "algorithm/TopologyDispatch.h"
 
 #include <stk_mesh/base/BulkData.hpp>
 #include <stk_mesh/base/Field.hpp>
@@ -23,7 +24,8 @@ class LinearSystem;
 // SCS diffusion operator into the matrix and minus the SCS fluxes at the
 // current temperature into the right-hand side. The nodal conductivity k is
 // interpolated to the SCS integration points.
-class AssembleDiffusionScsElemAlg : public SolverAlgorithm
+class AssembleDiffusionScsElemAlg
+  : public TopologyDispatch<AssembleDiffusionScsElemAlg, SolverAlgorithm>
 {
 public:
 
@@ -42,7 +44,7 @@ public:
   void execute() override;
 
   // Public because it launches a device lambda (nvcc requirement).
-  template <typename Element>
+  template <typename Traits>
   void execute_element(
     const stk::mesh::Selector& selector);
 
