@@ -152,8 +152,8 @@ when the launch is complete.
 
 Every algorithm, field or solver, reaches its kernels through one shared
 layer, \texttt{TopologyDispatch} (\texttt{algorithm/TopologyDispatch.h}),
-the only place that lists the supported topologies.  An algorithm is one
-of three kinds:
+which expands the lists of supported topologies in
+\texttt{element/TopologyTraits.h}.  An algorithm is one of three kinds:
 
 \begin{center}
 \begin{tabular}{llll}
@@ -205,6 +205,22 @@ void execute_element(const Selector& s) {
 }
 \end{lstlisting}
 
+\paragraph{Topology lists.}  \texttt{TopologyTraits.h} is the only place
+the supported topologies are listed:
+\begin{lstlisting}
+using SupportedElements     = TopologyList<Tet4Traits>;
+using SupportedFaces        = TopologyList<Tri3Traits>;
+using SupportedFaceElements =
+  TopologyList<FaceElementPair<Tri3Traits, Tet4Traits>>;
+\end{lstlisting}
+The dispatch expands them, and host queries search them: field sizes
+that depend on the element class come from the class, not the node count.
+\texttt{num\_face\_integration\_points(topo)} returns
+\texttt{Traits::Scs::numScsIp} of a supported face (Mare-Nalu:
+\texttt{get\_surface\_master\_element(topo)->numIntPoints\_}) and throws
+otherwise, so an unsupported face fails when its field is registered,
+before the mesh is populated.
+
 \paragraph{Why CRTP.}  A virtual function cannot be a template, so the
 base cannot reach a templated launcher through a virtual call.  With the
 derived class as a template argument (the Curiously Recurring Template
@@ -233,8 +249,8 @@ T_{\mathrm{ref}})$ couples the nodes of the face.
 \paragraph{Extending.}  A new algorithm derives from
 \texttt{TopologyDispatch}, calls one \texttt{dispatch\_*()} and provides the
 matching launcher; no dispatch code changes.  A new topology needs its
-element classes, one traits struct and one entry in the dispatch; no
-algorithm changes.  Each algorithm compiles one kernel per supported
+element classes, one traits struct and one entry in a list of
+\texttt{TopologyTraits.h}; no algorithm or dispatch changes.  Each algorithm compiles one kernel per supported
 topology whether or not the mesh contains it; launches for topologies
 absent from the mesh are skipped.
 
@@ -1108,7 +1124,8 @@ $\{\texttt{WALL}, \text{Tri3}, \text{Tet4}\}$, so all such walls share one
 algorithm.  \texttt{execute()} is \texttt{dispatch\_face\_element()},
 which checks the pair, and \texttt{initialize\_connectivity()} is
 \texttt{build\_face\_elem\_to\_node\_graph(partVec\_)}.  The specified temperature is a face-rank field
-(\texttt{wall\_temperature}, one value per face integration point), set
+(\texttt{wall\_temperature}, one value per face integration point,
+sized by \texttt{num\_face\_integration\_points}), set
 per part after the mesh is read, so one algorithm serves walls at
 different temperatures.
 
@@ -1196,7 +1213,7 @@ for (sideBlock : surface_1->subsets())        // face only
 Both are \texttt{WALL}; the class in the key keeps them separate
 (Section~\ref{sec:solverdriver}).
 
-\subsection{Time term: \texttt{AssembleTimeScvElemAlg}}
+\subsection{Time term: \texttt{AssembleHeatCondTimeScvElemAlg}}
 
 Registered as \texttt{INTERIOR} on the same element block as diffusion;
 it is a different class, so the driver keeps it as a separate algorithm
@@ -1206,9 +1223,8 @@ SCV class (\texttt{Traits::Scv}, \texttt{Tet4SCVElement}):
 \texttt{initialize\_connectivity()} is
 \texttt{build\_elem\_to\_node\_graph(partVec\_)}.  Per element: gather
 coordinates, $\rho$, $c_p$, $T$ and $T^{\mathrm{old}}$; compute the SCV
-volumes (\texttt{determinant}); then, with backward Euler and a
-consistent mass, at each SCV integration point owned by node
-$n = \texttt{ip\_node}(s)$:
+volumes (\texttt{determinant}); then, with backward Euler, at each SCV
+integration point owned by node $n = \texttt{ip\_node}(s)$:
 \begin{lstlisting}
 rho_ip, cp_ip, T_ip, Told_ip = sum_c N(s,c) (rho, cp, T, Told)_c
 massFac = rho_ip * cp_ip * V_s / dt
@@ -1219,14 +1235,36 @@ $T$ and $T^{\mathrm{old}}$ are the new and old states of the two-state
 \texttt{temperature} field.  The time step $\Delta t$ is a
 constructor argument, set once by the caller.
 
+\paragraph{Consistent or lumped mass.}  The table $N(s,c)$ is filled once
+per bucket, chosen by the constructor argument \texttt{lumpedMass}:
+\begin{lstlisting}
+if (lumpedMass) Element::shifted_shape_fcn(shapeFcn);  // at node ip_node(s)
+else            Element::shape_fcn(shapeFcn);          // at the SCV ip
+\end{lstlisting}
+\texttt{shifted\_shape\_fcn} evaluates the isoparametric shape functions
+at the reference location of the node that owns each SCV
+(\texttt{node\_location}), so for Tet4 $N(s,c) = \delta_{nc}$ and the mass
+is diagonal: $\rho_n c_{p,n} V_s/\Delta t$ on the diagonal and
+$-\rho_n c_{p,n} V_s (T_n - T_n^{\mathrm{old}})/\Delta t$ on the right.
+The ip loop is the same for both; the lumping applies to the lhs and the
+rhs alike.  It is an element loop, so no node algorithm or node-rank
+connectivity is needed; Hex8 and Wedge6 follow through their own
+\texttt{node\_location}.  In the input,
+\texttt{pde\_contributions: temperature: [lumped\_time, diffusion]}
+selects it (\texttt{time} is consistent; both throw).
+
 \subsection{Why the matrix is nonsymmetric}
 
 The wall term is the CVFEM counterpart of a Nitsche (interior-penalty)
 boundary condition in its incomplete form: consistency and penalty terms
-but no adjoint term.  In a Galerkin method the adjoint term
-$-\int k\nabla v\cdot\mathbf{n}\,(T - T_w)$ restores symmetry; in CVFEM
-the test functions are piecewise constant over control volumes, their
-gradient is zero, and the term vanishes.  The gradient row of node $n$
+but no adjoint term, as in Mare-Nalu's
+\texttt{ScalarFluxPenaltyElemKernel}.  In a Galerkin method the adjoint
+term $-\int_{\Gamma} k\nabla w\cdot\mathbf{n}\,(T - T_w)\,dA$ restores
+symmetry.  The CVFEM test function is the indicator of the control
+volume, so its gradient is a Dirac delta on the control-volume boundary
+(the basis of SUCV stabilization), and the adjoint term is concentrated
+where the subcontrol surfaces meet the boundary.  Its treatment is not
+straightforward, and it is omitted here.  The gradient row of node $n$
 reaches every element node while no transpose entry exists, so the
 matrix is nonsymmetric.  CVFEM diffusion on non-simplex elements is
 nonsymmetric in general, so GMRES is the default solver and nothing is
@@ -1264,7 +1302,7 @@ linsys.register_nodes(selectField(localIds));
 SolverAlgDriver driver(bulk, linsys);
 driver.add_algorithm<AssembleDiffusionScsElemAlg>(
   INTERIOR, &tet4Block, coordinates, temperature, conductivity);
-driver.add_algorithm<AssembleTimeScvElemAlg>(
+driver.add_algorithm<AssembleHeatCondTimeScvElemAlg>(
   INTERIOR, &tet4Block, coordinates, density, specificHeat, temperature,
   dt);
 for (sideBlock : surface_2->subsets())
@@ -1344,6 +1382,155 @@ over two, each owned row allocated to its final size.
 
 The test writes \texttt{heat\_conduction\_solve.exo} for inspection.
 
+\section{Application}\label{sec:app}
+
+\texttt{main.cpp} runs one input file:
+\begin{lstlisting}
+mpirun -np 6 mare -i cvfemHC.i -o cvfemHC.log
+\end{lstlisting}
+The classes follow Mare-Nalu, kept small:
+\begin{lstlisting}
+main            -i input, -o log; MareXEnv; parse; Simulation
+Simulation      Realms and the TimeIntegrator
+TimeIntegrator  fixed steps: advance realms, output, update states
+Realm           Mesh, equation systems, properties, ICs, BCs, output,
+                dual nodal volume
+InitialCondition, MaterialProperty
+                execute() sets a field on its parts; Constant* today
+Mesh            StkMeshIoBroker: read (RCB), populate, Exodus output
+EquationSystem  linear system, driver, local ids, solve_and_update
+HeatCondEquationSystem
+                fields, algorithm classes (time, diffusion, walls)
+\end{lstlisting}
+
+\paragraph{Environment.}  \texttt{MareXEnv::self().marexOutputP0()} is the
+log, as Mare-Nalu's \texttt{naluOutputP0()}: on rank 0 the \texttt{-o}
+file (or \texttt{std::cout}), on other ranks a stream that drops its
+output, so logging costs nothing there.
+
+\paragraph{Parsing.}  \texttt{parse\_input\_file} reads the YAML (yaml-cpp,
+\texttt{-DYAML\_DIR} as for Mare-Nalu) into plain structs
+(\texttt{InputOptions.h}); no other class sees YAML.  Parsing is strict:
+an unknown key, a missing required key, a reference to an undefined
+solver or realm, and a value not supported yet (for example
+\texttt{use\_edges: yes}) throw with the line number, where Mare-Nalu's
+\texttt{get\_if\_present} would ignore a misspelled key.  The options are
+printed to the log.
+
+\paragraph{Set-up order.}  \texttt{Realm::setup()} and
+\texttt{Realm::initialize()} are lists of calls, one method per task, as
+in Mare-Nalu; each loops over all equation systems:
+\begin{lstlisting}
+setup()                       before populate
+  create_mesh                 read metadata (RCB)
+  setup_parts                 interior parts, wall sideblocks
+  setup_nodal_fields          dual_nodal_volume; register_nodal_fields
+  setup_bc_fields             register_wall_bc_fields(sideblock, bc)
+  setup_property              MaterialProperty objects
+  setup_initial_conditions    InitialCondition objects
+initialize(startTime)         after populate
+  populate_mesh               coordinates sync_to_device
+  compute_geometry            dual nodal volume (device)
+  evaluate_properties         MaterialProperty::execute (device)
+  populate_initial_conditions InitialCondition::execute (device)
+  initialize_linear_systems
+  setup_interior_algorithms   register_interior_algorithm(part)
+  setup_bc                    register_wall_bc(sideblock, bc)
+  initialize_connectivity
+  create_output_mesh          output at the start time
+\end{lstlisting}
+The interior parts are the \texttt{material\_properties} targets, as in
+Mare-Nalu.  The wall parts are resolved once, in \texttt{setup\_parts}:
+the sideblocks of each boundary condition's targets, each paired with its
+options; a sideblock in two boundary conditions throws.  Later kinds (open,
+symmetry) get their own list and system calls.  Algorithms are registered
+after populate, unlike Mare-Nalu, because registration goes through the
+linear system.
+
+\paragraph{Properties and initial conditions.}  Each is an object with a
+virtual \texttt{execute()} (a host call that launches device work), built
+in \texttt{setup()} so that a field no equation system declared throws
+before populate.  \texttt{ConstantMaterialProperty} and
+\texttt{ConstantInitialCondition} set one nodal field on their parts with
+\texttt{field\_fill<DeviceSpace>}, every state.  Other kinds (user
+functions, property evaluators) are new classes; the realm only loops.
+
+\paragraph{Choices by name, on the host.}  \texttt{pde\_contributions:
+temperature: [time, diffusion]} selects the interior algorithm classes
+(\texttt{lumped\_time} for a lumped mass);
+the wall type follows from \texttt{wall\_user\_data}, as in Mare-Nalu
+(\texttt{temperature}: weak wall temperature; \texttt{heat\_transfer\_coefficient}
+and \texttt{reference\_temperature}: convection).  The value of
+\texttt{wall\_boundary\_condition} is only a name.
+
+\paragraph{Equation systems.}  \texttt{EquationSystem} owns what every
+system needs: the \texttt{LinearSystem}, its \texttt{SolverAlgDriver},
+the node-to-row field \texttt{<dof>\_local\_ids}, the dof's solution and
+increment fields, and the first-iteration residual norm.  A derived
+system declares its fields and calls
+\texttt{register\_solution(dofName, solution, increment, parts)}, and
+registers its algorithm classes on \texttt{driver\_}.
+\texttt{initialize\_linear\_system}, \texttt{initialize\_connectivity}
+and \texttt{provide\_norm} are not virtual.  \texttt{solve\_and\_update}
+is virtual with the base doing the nonlinear iterations: assemble the
+residual, its norm, stop if converged (never on the first iteration),
+solve for the increment, copy it to the increment field, and
+solution $+=$ increment.  \texttt{HeatCondEquationSystem} overrides it,
+for now calling the base; system-specific work (property updates,
+post-processing) goes around that call.  A coupled system (low Mach) is
+a container of such systems, one linear system each, as in Mare-Nalu.
+
+\paragraph{Timers.}  Wall times accumulate over the run and are reported
+by realm at its end (\texttt{Simulation::run} calls
+\texttt{Realm::dump\_timers()}): for each equation system, the minimum,
+average and maximum over the ranks of
+\begin{lstlisting}
+solve_and_update   Realm::advance, around each system's call (overrides included)
+assemble           EquationSystem::solve_and_update, driver_->execute()
+  execute          SolverAlgDriver::execute, zero and algorithms
+  load_complete    SolverAlgDriver::execute, endAssembly (the MPI)
+solve              EquationSystem::solve_and_update, linsys_->solve
+\end{lstlisting}
+Each is a \texttt{Kokkos::Timer} read after \texttt{Kokkos::fence()},
+since kernels are asynchronous on a GPU; the fences are cheap there and
+free on Serial.  The reductions are collective; only rank 0 writes.
+Imbalance in \texttt{execute} shows as waiting in
+\texttt{load\_complete}.  On the cvfemHC test (2 ranks, debug build)
+assembly is 98\% of the run (31 of 32 s) and the solve 0.5 s, far more
+than the kernels need: per-call set-up (\texttt{get\_updated\_ngp\_mesh},
+\texttt{data<>()}) or the build type is the first suspect.
+
+\paragraph{Time loop.}  Each step: every realm's nonlinear iterations
+(\texttt{equation\_systems: max\_iterations}, each system's own
+\texttt{max\_iterations} inside), output every \texttt{output\_frequency}
+steps, then $N \leftarrow NP1$ by a device copy for every two-state field.
+The time step reaches \texttt{AssembleHeatCondTimeScvElemAlg} at registration, so
+it is fixed for the run.
+
+\paragraph{Tests.}  Unit tests are in \texttt{tests/unit}; regression
+tests are in \texttt{tests/integrated/<name>/} with \texttt{<name>.i} and
+\texttt{<name>.norm.gold}.  Each time step logs
+\begin{lstlisting}
+Mean System Norm: <norm> <step> <time>
+\end{lstlisting}
+the mean over the realm's equation systems of the first nonlinear
+residual norm of the step.  \texttt{tests/integrated/pass\_fail.sh} runs
+\texttt{mare} and compares every step with the gold file to an absolute
+tolerance, as in Mare-Nalu; a relative tolerance fails late in the run,
+where the norm is near $10^{-7}$ and rank counts differ by $3\times10^{-7}$
+relative ($3.4\times10^{-13}$ absolute).  \texttt{cvfemHC} (consistent mass) and
+\texttt{cvfemHCLumped} (\texttt{lumped\_time}) run on 1 and 2 ranks with
+tolerance $10^{-10}$, each in \texttt{build/tests/integrated/<name>/np<N>},
+which links \texttt{mesh/} (mesh paths are relative to the working
+directory).  To accept a new result, copy \texttt{cvfemHC.norm} over the
+gold file.  Accuracy against the exact solution is checked by
+\texttt{HeatConductionSolveTest}.  The system is in residual form and the
+first iteration of every step always solves, so an inexact linear solve
+(the input's tolerance is $10^{-5}$) only slows convergence: the final
+temperature is within $4.0\times10^{-8}$ of the exact steady solution, as
+in the heat conduction test.  \texttt{convergence\_tolerance} only stops
+further iterations within a step.
+
 \section{Design Principles}
 
 \begin{enumerate}
@@ -1353,7 +1540,7 @@ algorithms.
 \item Variants are separate algorithm classes chosen at registration; no
 template policies on algorithms and no switches inside kernels.
 \item Topology dispatch is shared (\texttt{TopologyDispatch}); supported
-topologies are listed once.
+topologies are listed once (\texttt{TopologyTraits.h}).
 \item One Kokkos team represents one bucket; elements are distributed
 with \texttt{TeamThreadRange}.
 \item Element operations are separated from algorithm orchestration;
@@ -1393,14 +1580,20 @@ Quad4:Wedge6 and Quad4:Hex8, and a debug check of the face permutation.
 The SCV \texttt{grad\_op} uses the constant Tet4 gradient; a Hex8 class
 must evaluate it at each SCV point.
 \item \textbf{Time integration.}  The time step is a constant passed to
-\texttt{AssembleTimeScvElemAlg} at construction; it should come from a
+\texttt{AssembleHeatCondTimeScvElemAlg} at construction; it should come from a
 time integrator shared with the driver loop, with BDF2 as in Mare-Nalu.  The old state is
 a device copy; STK state rotation is the alternative.
 \item \textbf{Variable conductivity.}  With uniform $k$ the heat
 conduction solution does not depend on $k$; a variable-$k$ exact solution
 is needed to test the conductivity path.
-\item \textbf{Solver input.}  Solver and preconditioner options from a
-parameter list rather than the caller.
+\item \textbf{Assembly cost.}  The timers show assembly dominating the
+run (Application, Timers); profile the per-call set-up of the algorithms
+and compare with a release build.
+\item \textbf{Application.}  The time step is fixed at registration
+(variable steps need the algorithms to read it from the time integrator);
+only constant properties and initial conditions (other kinds are new
+\texttt{MaterialProperty} and \texttt{InitialCondition} classes, with a
+type key in the input).
 \end{enumerate}
 
 \end{document}

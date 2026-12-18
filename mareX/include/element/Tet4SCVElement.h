@@ -220,6 +220,46 @@ struct Tet4SCVElement
     }
   }
 
+  // Shape functions shifted to the nodes: evaluated at the location of the
+  // node that owns each SCV integration point (ip_node), which lumps the mass.
+  KOKKOS_FUNCTION
+  static void shifted_shape_fcn(
+    const ShapeFcnView& shapeFcn)
+  {
+    for (int ip = 0; ip < numScvIp; ++ip) {
+
+      const int node = ip_node(ip);
+
+      double shape[nodesPerElement];
+
+      detail::tet4_shape_functions(
+        node_location(node, 0),
+        node_location(node, 1),
+        node_location(node, 2),
+        shape);
+
+      for (int ic = 0; ic < nodesPerElement; ++ic) {
+        shapeFcn(ip, ic) = shape[ic];
+      }
+    }
+  }
+
+  // Reference node locations: node_location(node, dim) is the dim-th
+  // reference coordinate of element node node.
+  KOKKOS_FUNCTION
+  static double node_location(
+    const int node,
+    const int dim)
+  {
+    const double nodeLoc[nodesPerElement][spatialDim] = {
+      {0.0, 0.0, 0.0},
+      {1.0, 0.0, 0.0},
+      {0.0, 1.0, 0.0},
+      {0.0, 0.0, 1.0}};
+
+    return nodeLoc[node][dim];
+  }
+
   // ipNodeMap: maps each SCV integration point to the element node that
   // owns it, i.e. ipNodeMap[ip] = node.
   //

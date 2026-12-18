@@ -73,6 +73,12 @@ public:
 
   void execute();
 
+  // Accumulated wall time (s) of the algorithms (with the zero) and of
+  // load_complete, over all calls to execute().
+  double time_execute() const { return timeExecute_; }
+
+  double time_load_complete() const { return timeLoadComplete_; }
+
 protected:
 
   // Default: zero the matrix and right-hand side.
@@ -89,6 +95,10 @@ private:
 
   std::map<AlgorithmKey,
     std::unique_ptr<SolverAlgorithm>> algMap_;
+
+  double timeExecute_ = 0.0;
+
+  double timeLoadComplete_ = 0.0;
 };
 
 } // namespace mare

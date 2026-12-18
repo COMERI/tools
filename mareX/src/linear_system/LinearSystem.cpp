@@ -27,6 +27,7 @@
 #include <Kokkos_DualView.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <stdexcept>
 
 namespace mare{
@@ -368,7 +369,8 @@ LinearSystem::solve(
   const std::string& preconditionerType,
   const double tolerance,
   const int maxIterations,
-  int& numIterations)
+  int& numIterations,
+  const int krylovSpaceSize)
 {
   using OP = Tpetra::Operator<Scalar, LO, GO, Node>;
   using RowMatrix = Tpetra::RowMatrix<Scalar, LO, GO, Node>;
@@ -406,6 +408,13 @@ LinearSystem::solve(
   // Tolerance is on the residual relative to the initial residual (Belos default).
   solverParams->set("Convergence Tolerance", tolerance);
   solverParams->set("Maximum Iterations", maxIterations);
+  // GMRES restart length; other solvers do not take it.
+  std::string solverName = solverType;
+  std::transform(solverName.begin(), solverName.end(), solverName.begin(),
+                 [](unsigned char c) { return std::toupper(c); });
+  if (krylovSpaceSize > 0 && solverName.find("GMRES") != std::string::npos) {
+    solverParams->set("Num Blocks", krylovSpaceSize);
+  }
   // Errors and warnings only; the caller reports iterations.
   solverParams->set("Verbosity",
                     Belos::Errors + Belos::Warnings);

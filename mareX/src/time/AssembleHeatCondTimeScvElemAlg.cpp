@@ -5,7 +5,7 @@
 /*  directory structure                                                   */
 /*------------------------------------------------------------------------*/
 
-#include "time/AssembleTimeScvElemAlg.h"
+#include "time/AssembleHeatCondTimeScvElemAlg.h"
 
 #include "linear_system/LinearSystem.h"
 
@@ -38,6 +38,7 @@ void assemble_element_time(
   const auto& temperatureNData,
   const auto& linsys,
   const double dt,
+  const bool lumpedMass,
   const unsigned bucketId)
 {
   // Number of elements in this element-rank bucket.
@@ -79,9 +80,15 @@ void assemble_element_time(
     Element::numScvIp,
     Element::nodesPerElement);
 
-  // The shape functions at the SCV integration points do not depend on the
-  // element, so they are filled once per thread.
-  Element::shape_fcn(shapeFcn);
+  // The shape functions (at the SCV integration points, or shifted to the
+  // nodes for a lumped mass) do not depend on the element, so they are filled
+  // once per thread.
+  if (lumpedMass) {
+    Element::shifted_shape_fcn(shapeFcn);
+  }
+  else {
+    Element::shape_fcn(shapeFcn);
+  }
 
   Kokkos::parallel_for(
     Kokkos::TeamThreadRange(team, 0_entity, numElements),
@@ -170,8 +177,8 @@ void assemble_element_time(
 } // namespace
 
 
-AssembleTimeScvElemAlg::
-AssembleTimeScvElemAlg(
+AssembleHeatCondTimeScvElemAlg::
+AssembleHeatCondTimeScvElemAlg(
   stk::mesh::BulkData& bulk,
   stk::mesh::Part* part,
   LinearSystem& linsys,
@@ -179,33 +186,35 @@ AssembleTimeScvElemAlg(
   stk::mesh::Field<double>& density,
   stk::mesh::Field<double>& specificHeat,
   stk::mesh::Field<double>& temperature,
-  const double dt)
+  const double dt,
+  const bool lumpedMass)
   : TopologyDispatch(bulk, part, linsys),
     coordinates_(coordinates),
     density_(density),
     specificHeat_(specificHeat),
     temperatureNp1_(temperature.field_of_state(stk::mesh::StateNP1)),
     temperatureN_(temperature.field_of_state(stk::mesh::StateN)),
-    dt_(dt)
+    dt_(dt),
+    lumpedMass_(lumpedMass)
 {
   // nothing to do
 }
 
 void
-AssembleTimeScvElemAlg::initialize_connectivity()
+AssembleHeatCondTimeScvElemAlg::initialize_connectivity()
 {
   linsys_.build_elem_to_node_graph(partVec_);
 }
 
 void
-AssembleTimeScvElemAlg::execute()
+AssembleHeatCondTimeScvElemAlg::execute()
 {
   dispatch_element();
 }
 
 template <typename Traits>
 void
-AssembleTimeScvElemAlg::execute_element(
+AssembleHeatCondTimeScvElemAlg::execute_element(
   const stk::mesh::Selector& selector)
 {
   using Element = typename Traits::Scv;
@@ -241,6 +250,7 @@ AssembleTimeScvElemAlg::execute_element(
 
   // Local copy for the device lambda (no capture of this).
   const double dt = dt_;
+  const bool lumpedMass = lumpedMass_;
 
   // Device-callable view of the linear system, valid after finalize().
   auto linsysHandle = linsys_.device_handle();
@@ -285,6 +295,7 @@ AssembleTimeScvElemAlg::execute_element(
         temperatureNData,
         linsysHandle,
         dt,
+        lumpedMass,
         bucketId);
     });
 }
