@@ -21,8 +21,9 @@
 #include <stdexcept>
 #include <string>
 
-// Topology dispatch shared by all algorithms (CRTP). The supported element
-// topologies, face topologies and face:element pairs are listed here only.
+// Topology dispatch shared by all algorithms (CRTP). It expands the lists of
+// supported element topologies, face topologies and face:element pairs in
+// element/TopologyTraits.h.
 // An algorithm derives from TopologyDispatch<Derived> (field algorithms) or
 // TopologyDispatch<Derived, SolverAlgorithm> (solver algorithms), calls one of
 // dispatch_element(), dispatch_face() or dispatch_face_element() in execute(),
@@ -38,14 +39,6 @@
 
 namespace mare{
 
-// A face:element pair of traits.
-template <typename FaceTraits, typename ElemTraits>
-struct FaceElementPair
-{
-  using Face = FaceTraits;
-  using Elem = ElemTraits;
-};
-
 template <typename Derived, typename Base = Algorithm>
 class TopologyDispatch : public Base
 {
@@ -55,22 +48,19 @@ public:
 
 protected:
 
-  // Supported element topologies.
   void dispatch_element()
   {
-    dispatch_elements<Tet4Traits>();
+    dispatch_elements(SupportedElements{});
   }
 
-  // Supported face topologies.
   void dispatch_face()
   {
-    dispatch_faces<Tri3Traits>();
+    dispatch_faces(SupportedFaces{});
   }
 
-  // Supported face:element pairs.
   void dispatch_face_element()
   {
-    dispatch_face_elements<FaceElementPair<Tri3Traits, Tet4Traits>>();
+    dispatch_face_elements(SupportedFaceElements{});
   }
 
 private:
@@ -122,7 +112,7 @@ private:
   }
 
   template <typename... Traits>
-  void dispatch_elements()
+  void dispatch_elements(TopologyList<Traits...>)
   {
     check_supported<Traits...>(stk::topology::ELEM_RANK);
     (launch_element<Traits>(), ...);
@@ -138,7 +128,7 @@ private:
   }
 
   template <typename... Traits>
-  void dispatch_faces()
+  void dispatch_faces(TopologyList<Traits...>)
   {
     check_supported<Traits...>(this->bulk_.mesh_meta_data().side_rank());
     (launch_face<Traits>(), ...);
@@ -154,7 +144,7 @@ private:
   }
 
   template <typename... Pairs>
-  void dispatch_face_elements()
+  void dispatch_face_elements(TopologyList<Pairs...>)
   {
     // Once: the parts share one face:element pair (sideblocks only).
     if (!checked_) {

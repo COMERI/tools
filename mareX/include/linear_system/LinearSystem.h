@@ -115,14 +115,16 @@ public:
   // Solve A x = b for the owned rows with a right-preconditioned Belos solver
   // (solverType, e.g. "GMRES") and an Ifpack2 relaxation preconditioner
   // (preconditionerType, e.g. "Jacobi"). x is on owned_map(); it is the initial
-  // guess on entry and the solution on exit. Returns true if converged.
+  // guess on entry and the solution on exit. krylovSpaceSize is the GMRES
+  // restart length; 0 keeps the Belos default. Returns true if converged.
   bool solve(
     MultiVector& x,
     const std::string& solverType,
     const std::string& preconditionerType,
     const double tolerance,
     const int maxIterations,
-    int& numIterations);
+    int& numIterations,
+    const int krylovSpaceSize = 0);
 
   // Device: copy x (on owned_map(), one column) into a one-component nodal
   // field on every node with a row; shared nodes get their owner's value.

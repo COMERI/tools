@@ -9,7 +9,7 @@
 #include "diffusion/AssembleConvectionScsWallAlg.h"
 #include "diffusion/AssembleDiffusionScsElemAlg.h"
 #include "diffusion/AssembleDiffusionScsPenaltyWallAlg.h"
-#include "time/AssembleTimeScvElemAlg.h"
+#include "time/AssembleHeatCondTimeScvElemAlg.h"
 #include "linear_system/LinearSystem.h"
 #include "algorithm/SolverAlgDriver.h"
 #include "element/Tri3SCSElement.h"
@@ -347,14 +347,15 @@ main(int argc, char** argv)
         conductivity);
 
       // A different class on the same part: a separate algorithm.
-      driver.add_algorithm<mare::AssembleTimeScvElemAlg>(
+      driver.add_algorithm<mare::AssembleHeatCondTimeScvElemAlg>(
         intAlgType,
         &tet4Part,
         *coordinates,
         density,
         specificHeat,
         temperature,
-        dt);
+        dt,
+        false);
 
       // add the sideblocks of all of the wall parts
       for (stk::mesh::Part* wallPart : wallParts) {

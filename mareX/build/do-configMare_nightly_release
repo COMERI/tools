@@ -1,6 +1,7 @@
-trilinos_install_dir=/home/spdomino/gitHubWork/scratch_build/install/gcc14.3.0/Trilinos_nightly_release
-mpi_base_dir=/home/spdomino/gitHubWork/scratch_build/install/gcc14.3.0/openmpi-4.1.2
-
+install_dir=/Users/spdomino/gitHubWork/scratch_build/install/clang_17.0
+trilinos_install_dir=$install_dir/Trilinos_nightly_release
+yaml_dir=$install_dir/yaml/0.9.0
+cmake_exe=$install_dir/cmake/3.31.10/bin/cmake
 EXTRA_ARGS=$@
 
 # Cleanup old cache before we configure
@@ -8,8 +9,8 @@ EXTRA_ARGS=$@
 find . -name "CMakeFiles" -exec rm -rf {} \;
 rm -f CMakeCache.txt
 
-cmake \
+$cmake_exe \
   -DTrilinos_DIR:PATH=$trilinos_install_dir/lib/cmake/Trilinos \
-  -DMPI_BASE_DIR:PATH=$mpi_base_dir \
+  -DYAML_DIR:PATH=$yaml_dir \
 $EXTRA_ARGS \
 ../

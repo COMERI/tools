@@ -5,8 +5,8 @@
 /*  directory structure                                                   */
 /*------------------------------------------------------------------------*/
 
-#ifndef ASSEMBLE_TIME_SCV_ELEM_ALG_H
-#define ASSEMBLE_TIME_SCV_ELEM_ALG_H
+#ifndef ASSEMBLE_HEAT_COND_TIME_SCV_ELEM_ALG_H
+#define ASSEMBLE_HEAT_COND_TIME_SCV_ELEM_ALG_H
 
 #include "algorithm/SolverAlgorithm.h"
 #include "algorithm/TopologyDispatch.h"
@@ -20,20 +20,22 @@ namespace mare{
 
 class LinearSystem;
 
-// Assembles the time term rho cp dT/dt (backward Euler, consistent mass) into
+// Assembles the heat conduction time term rho cp dT/dt (backward Euler) into
 // the linear system in residual form. At each SCV integration point, owned by
 // node n, with volume V_s and shape functions N_c:
 //   lhs(n, c) += rho_ip cp_ip V_s N_c / dt
 //   rhs[n]    -= rho_ip cp_ip V_s (T_ip - Told_ip) / dt
 // with rho, cp, T and Told interpolated from the nodes. T is the
 // temperature's new state and Told its old state (a two-state field); rho and
-// cp are nodal fields; dt is the time step.
-class AssembleTimeScvElemAlg
-  : public TopologyDispatch<AssembleTimeScvElemAlg, SolverAlgorithm>
+// cp are nodal fields; dt is the time step. The mass is consistent (N_c at the
+// integration point) or lumped (N_c shifted to node n, so N_c = delta_nc),
+// chosen at construction.
+class AssembleHeatCondTimeScvElemAlg
+  : public TopologyDispatch<AssembleHeatCondTimeScvElemAlg, SolverAlgorithm>
 {
 public:
 
-  AssembleTimeScvElemAlg(
+  AssembleHeatCondTimeScvElemAlg(
     stk::mesh::BulkData& bulk,
     stk::mesh::Part* part,
     LinearSystem& linsys,
@@ -41,9 +43,10 @@ public:
     stk::mesh::Field<double>& density,
     stk::mesh::Field<double>& specificHeat,
     stk::mesh::Field<double>& temperature,
-    const double dt);
+    const double dt,
+    const bool lumpedMass);
 
-  ~AssembleTimeScvElemAlg() = default;
+  ~AssembleHeatCondTimeScvElemAlg() = default;
 
   void initialize_connectivity() override;
 
@@ -67,6 +70,8 @@ private:
   stk::mesh::Field<double>& temperatureN_;
 
   const double dt_;
+
+  const bool lumpedMass_;
 };
 
 } // namespace mare

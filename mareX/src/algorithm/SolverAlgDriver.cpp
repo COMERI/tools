@@ -9,6 +9,8 @@
 
 #include "linear_system/LinearSystem.h"
 
+#include <Kokkos_Core.hpp>
+
 namespace mare{
 
 SolverAlgDriver::
@@ -34,13 +36,19 @@ SolverAlgDriver::initialize_connectivity()
 void
 SolverAlgDriver::execute()
 {
+  // Kernels are asynchronous: fence before reading a timer.
+  Kokkos::Timer timer;
   pre_work();
-
   for (auto& entry : algMap_) {
     entry.second->execute();
   }
+  Kokkos::fence();
+  timeExecute_ += timer.seconds();
 
+  timer.reset();
   post_work();
+  Kokkos::fence();
+  timeLoadComplete_ += timer.seconds();
 }
 
 void
